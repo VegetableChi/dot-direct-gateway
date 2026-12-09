@@ -1,0 +1,32 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local runtime data and backups
+backups/
+*.log
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+
+# Credentials and local environment settings
+.env
+.env.*
+!.env.example
+*.dpapi
+*.pem
+*.key
+
+# Editor and OS files
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store

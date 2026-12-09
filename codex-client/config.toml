@@ -1,0 +1,16 @@
+model_provider = "custom"
+model = "dot"
+model_reasoning_effort = "none"
+web_search = "disabled"
+
+[model_providers.custom]
+name = "Dot Local Gateway"
+base_url = "http://127.0.0.1:8789/v1"
+wire_api = "responses"
+env_key = "DOT_GATEWAY_KEY"
+request_max_retries = 0
+stream_max_retries = 0
+stream_idle_timeout_ms = 120000
+
+[analytics]
+enabled = false
