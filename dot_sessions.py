@@ -26,6 +26,28 @@ def digest(value):
     return hashlib.sha256(encoded(value).encode('utf-8')).hexdigest()
 
 
+def normalize_tool_pending_ack(reply, frame, bridge_id, tools):
+    """Normalize only a correlated pending-tool phase; never authorize a tool."""
+    if not isinstance(reply, dict) or reply.get('status') != 'tool_pending':
+        return reply
+    if not all(reply.get(k) == frame.get(k) for k in ('protocol', 'session', 'generation', 'sequence')):
+        return reply
+    worker, reviewer = reply.get('worker_id'), reply.get('reviewer_id')
+    if (not all(isinstance(x, str) and re.fullmatch(r'[A-Za-z0-9_./:-]{1,240}', x) for x in (worker, reviewer))
+            or worker == reviewer or frame.get('worker_id') not in (None, worker)
+            or frame.get('reviewer_id') not in (None, reviewer)):
+        return reply
+    candidate = reply.get('reply')
+    if isinstance(candidate, str):
+        candidate = reply_object(candidate)
+    calls = candidate.get('tool_calls') if isinstance(candidate, dict) else None
+    if (not bridge_id or not isinstance(candidate, dict) or candidate.get('bridge_id') != bridge_id
+            or not isinstance(calls, list) or not calls
+            or any(not isinstance(c, dict) or c.get('name') not in tools or not isinstance(c.get('arguments'), dict) for c in calls)):
+        return reply
+    return {**reply, 'status': 'ok', 'review_status': 'tool_pending'}
+
+
 def synchronous_review(calls):
     """Schedule extra quality review; this is NOT the client's permission check."""
     impact_name = re.compile(r'(^|[._:/-])(apply_patch|edit|write|delete|remove|publish|deploy|upload|purchase|payment|transfer|send_email)([._:/-]|$)', re.I)
@@ -570,6 +592,7 @@ class Run:
                     raise ValueError('Current context summary is not correlated or contains executable calls')
                 reply['reply']=summary['content']
                 self.response_bridge_id=None
+            reply = normalize_tool_pending_ack(reply, frame, self.response_bridge_id or self.request.bridge_id, self.request.tools)
             reviewing = frame['action'] == 'review_candidate'
             if (self.store.native_model and reply.get('status') == 'ok'
                     and reply.get('native_model') != self.store.native_model):

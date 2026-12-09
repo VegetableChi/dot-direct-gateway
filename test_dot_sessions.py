@@ -55,6 +55,33 @@ class Master:
 
 
 class DotSessionTests(unittest.TestCase):
+    def test_tool_pending_top_status_keeps_real_pair_and_remains_a_tool_candidate(self):
+        self.store.review_gate = False
+        self.store.native_model = 'gpt-6.2-astra'
+        req = self.tool_request()
+        self.master.reply_override = json.dumps({'bridge_id': req.bridge_id, 'content': '',
+            'tool_calls': [{'name': 'read_file', 'arguments': {'path': 'proof.txt'}}]})
+        original = self.master.ask
+        def pending(prompt):
+            reply = json.loads(original(prompt))
+            reply.update(status='tool_pending', review_status='audit_skipped', review_reply=None, native_model='gpt-6.2-astra')
+            return json.dumps(reply)
+        self.master.ask = pending
+        run = self.execute('pending-tool-status', req)
+        self.assertEqual(run.state['seq'], 1)
+        self.assertTrue(run.state['worker'])
+        raw = json.loads(run.state['last_response'])['choices'][0]['message']['content']
+        _, finish = decode_reply(raw, req.tools, req.tool_choice, req.parallel_tools, req.bridge_id)
+        self.assertEqual(finish, 'tool_calls')
+
+    def test_pending_status_does_not_accept_crossed_identity_bridge_or_unknown_tool(self):
+        from dot_sessions import normalize_tool_pending_ack
+        frame = {'protocol':'DOT_SESSION_V4','session':'session','generation':'generation','sequence':1,'worker_id':None,'reviewer_id':None}
+        original = dict(frame, worker_id='/root/worker',reviewer_id='/root/reviewer',status='tool_pending',
+            reply={'bridge_id':'a'*32,'tool_calls':[{'name':'read_file','arguments':{'path':'proof.txt'}}]})
+        for changed in [dict(original,session='other'),dict(original,reply={'bridge_id':'b'*32,'tool_calls':original['reply']['tool_calls']}),dict(original,worker_id='/root/reviewer')]:
+            self.assertEqual(normalize_tool_pending_ack(changed,frame,'a'*32,{'read_file':{}})['status'],'tool_pending')
+
     def test_explicit_native_model_is_passed_and_requires_matching_ack(self):
         self.store.native_model = 'gpt-6.2-astra'
         original = self.master.ask
