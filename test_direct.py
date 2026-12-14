@@ -14,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from direct import AUTH_CLAIMS, Direct, LocalAuth, OfficialTransport, RoomLane, MAX_JSON, MAX_HISTORY_JSON, rejection_diagnostics
+from direct import (AUTH_CLAIMS, Direct, LocalAuth, OfficialTransport, RoomLane, MAX_JSON,
+                    MAX_HISTORY_JSON, history_pages, response_limit, rejection_diagnostics)
 from gateway import GatewayError, make_server
 
 
@@ -90,6 +91,41 @@ def backend(f, room="room-test", timeout=.2):
 
 
 class DirectTest(unittest.TestCase):
+    def test_https_reuse_is_limited_to_one_turn_and_fresh_post(self):
+        transport = OfficialTransport()
+        with patch('http.client.HTTPSConnection') as factory:
+            from unittest.mock import MagicMock
+            connections = [MagicMock() for _ in range(3)]
+            factory.side_effect = connections
+            for conn in connections:
+                response = conn.getresponse.return_value
+                response.status, response.will_close = 200, False
+                response.read.return_value = b'{}'
+                response.isclosed.return_value = True
+            with transport.turn():
+                transport('GET', '/first', {}, None, 8)
+                transport('GET', '/second', {}, None, 4)
+                connections[0].sock.settimeout.assert_called_with(4)
+                transport('POST', '/send', {}, b'{}', 7)
+                transport('GET', '/poll', {}, None, 3)
+                self.assertEqual(factory.call_count, 2)
+            with transport.turn():
+                transport('GET', '/another', {}, None, 5)
+            self.assertEqual([c.request.call_count for c in connections], [2, 2, 1])
+            for conn in connections:
+                conn.close.assert_called_once()
+
+    def test_broken_connection_is_discarded_without_automatic_post_retry(self):
+        transport = OfficialTransport()
+        with patch('http.client.HTTPSConnection') as factory, transport.turn():
+            conn = factory.return_value
+            conn.request.side_effect = ConnectionResetError
+            with self.assertRaises(ConnectionResetError):
+                transport('POST', '/send', {}, b'{}', 4)
+            conn.request.assert_called_once()
+            conn.close.assert_called_once()
+            self.assertEqual(transport.local.pool, [])
+
     def test_lost_post_ack_is_recovered_by_reading_without_resending(self):
         f = Fixture()
         def transport(method, path, headers, body, timeout):
@@ -99,6 +135,45 @@ class DirectTest(unittest.TestCase):
             return result
         self.assertEqual(backend(transport).ask('17+25'), '42')
         self.assertEqual(f.posts, 1)
+
+    def test_history_backfill_across_busy_room_and_lost_receipt(self):
+        for lost in (True, False):
+            with self.subTest(lost=lost):
+                peer, reads = Fixture(), []
+                def transport(method, path, headers, body, timeout):
+                    base = path.split('&')[0]
+                    status, data = peer.route(method, base, body)
+                    if method == 'POST' and lost:
+                        raise ConnectionResetError()
+                    if base.endswith('messages?limit=32'):
+                        reads.append(path)
+                        items = data['items']
+                        if path == base:
+                            # The correct answer is either on the older page or
+                            # ahead of the missing receipt, behind a wrong parent.
+                            data['items'] = [{'id': 'new-'+str(i)} for i in range(30)] + [
+                                items[3], items[-1] if lost else {'id': 'recent'}]
+                        else:
+                            self.assertEqual(path, base + '&before=new-0')
+                            data['items'] = items[:-1] if lost else items
+                    return status, json.dumps(data).encode()
+                self.assertEqual(backend(transport).ask('17+25'), '42')
+                self.assertEqual((peer.posts, len(reads)), (1, 2))
+
+    def test_history_paging_is_bounded_and_validates_cursors(self):
+        path = '/messaging/rooms/test/messages'
+        base = path + '?limit=32&before='
+        self.assertEqual(response_limit('GET', base+'m_1'), MAX_HISTORY_JSON)
+        self.assertEqual(response_limit('GET', base+'m&other=1'), MAX_JSON)
+        self.assertEqual(response_limit('POST', base+'m_1'), MAX_JSON)
+        for cursor, previous, pages in [('bad&id', None, 1), ('repeat', None, 2),
+                                        ('recent', 'recent', 1), (None, None, 4)]:
+            reads = []
+            def call(url):
+                reads.append(url)
+                return {'items': [{'id': cursor or str(len(reads))}]*32}
+            self.assertEqual(len(list(history_pages(call, path, previous))), pages)
+            self.assertEqual(len(reads), pages)
 
     def test_missing_post_receipt_does_not_accept_unbound_reply_or_resend(self):
         f = Fixture();attempts = []

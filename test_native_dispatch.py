@@ -55,6 +55,87 @@ class Parent:
 
 
 class NativeDispatchTests(unittest.TestCase):
+    def test_model_ack_survives_dispatch_collection_and_continuation(self):
+        from direct import Direct
+        from dot_sessions import DotSessions
+        from test_dot_sessions import request, response
+        class ModelParent(Parent):
+            def ask_tracked_until(self, text, track, deadline):
+                reply = json.loads(super().ask_tracked_until(text, track, deadline))
+                if reply['action'] == 'dispatch':
+                    reply['native_model'] = envelope(text)['native_model']
+                return json.dumps(reply)
+        for model in ('gpt-6.3-astra', 'gpt-6.2-astra'):
+            parent, backend = ModelParent(), Direct(None, None, 'fixture')
+            backend.native_dispatcher = self.setup_dispatcher(parent)
+            store = DotSessions(':memory:', native_model=model)
+            self.addCleanup(store.close)
+            messages = []
+            for text in ('demo', 'continue'):
+                messages.append({'role':'user','content':text})
+                req = request(messages)
+                run = store.begin('session', req)
+                answer = run.ask(backend, req.text, lambda _:None, time.monotonic()+3)
+                run.commit(response(answer))
+                messages.append({'role':'assistant','content':answer})
+            self.assertEqual([f['native_model'] for f in parent.deliveries.values()], [model, model])
+            self.assertEqual([f['action'] for f in parent.deliveries.values()], ['create_pair','append'])
+
+    def test_missing_or_conflicting_model_receipt_is_blocked_without_retry(self):
+        class WrongModel(Parent):
+            def ask_tracked_until(self, text, track, deadline):
+                result = json.loads(super().ask_tracked_until(text, track, deadline))
+                if result['action'] == 'dispatch':
+                    result['native_model'] = 'gpt-6.2-astra'
+                return json.dumps(result)
+        for parent in (Parent(), WrongModel()):
+            dispatcher = self.setup_dispatcher(parent)
+            frame = dict(envelope(control()), native_model='gpt-6.3-astra')
+            for _ in range(2):
+                with self.assertRaises(GatewayError) as caught:
+                    dispatcher.submit(json.dumps(frame), lambda _:None, time.monotonic()+3)
+                self.assertEqual(caught.exception.code, 'native_model_unverified')
+            self.assertEqual(len(parent.calls), 1)
+            self.assertEqual(dispatcher.snapshot()['unverified'], 1)
+
+    def test_missing_recovery_receipt_never_creates_a_new_job(self):
+        parent = Parent()
+        dispatcher = self.setup_dispatcher(parent)
+        frame = dict(envelope(control()), resume_only=True)
+        with self.assertRaises(GatewayError) as caught:
+            dispatcher.submit(json.dumps(frame), lambda _:None, time.monotonic()+3)
+        self.assertEqual(caught.exception.code, 'native_async_receipt_missing')
+        self.assertEqual(parent.calls, [])
+
+    def test_verified_model_survives_restart_before_collection(self):
+        parent = Parent()
+        ask = parent.ask_tracked_until
+        def reply(text, track, deadline):
+            result = json.loads(ask(text, track, deadline))
+            if result['action'] == 'dispatch':
+                result['native_model'] = 'gpt-6.3-astra'
+            return json.dumps(result)
+        parent.ask_tracked_until = reply
+        raw = json.dumps(dict(envelope(control()), native_model='gpt-6.3-astra'))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'queue.sqlite3'
+            dispatcher = NativeDispatcher(parent, path, poll_interval=.01)
+            def fail_collect(jobs):
+                raise GatewayError(504, 'dot_timeout', 'Simulated interrupted collection.')
+            dispatcher._collect = fail_collect
+            try:
+                with self.assertRaises(GatewayError):
+                    dispatcher.submit(raw, lambda _:None, time.monotonic()+3)
+            finally:
+                dispatcher.close()
+            recovered = NativeDispatcher(parent, path, poll_interval=.01)
+            try:
+                result, _ = recovered.submit(raw, lambda _:None, time.monotonic()+3)
+                self.assertEqual(json.loads(result)['native_model'], 'gpt-6.3-astra')
+                self.assertEqual(sum(c[0]=='dispatch' for c in parent.calls), 1)
+            finally:
+                recovered.close()
+
     def setup_dispatcher(self,parent,db=':memory:',capacity=3):
         d=NativeDispatcher(parent,db,max_pairs=capacity,poll_interval=.01)
         self.addCleanup(d.close)

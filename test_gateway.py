@@ -96,6 +96,37 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.request(key='restart'), first)
         self.backend.ask.assert_called_once()
 
+    def test_diagnostics_are_authenticated_and_exclude_content_and_keys(self):
+        self.request(text='PRIVATE-QUESTION', key='private-replay-key')
+        self.request(text='PRIVATE-QUESTION', key='private-replay-key')
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        self.addCleanup(conn.close)
+        conn.request('GET', '/v1/diagnostics')
+        r = conn.getresponse()
+        r.read()
+        self.assertEqual(r.status, 401)
+        conn.request('GET', '/v1/diagnostics', headers={'Authorization': 'Bearer test-local-key-123'})
+        response = conn.getresponse()
+        body = response.read()
+        self.assertEqual(response.status, 200)
+        recent = json.loads(body)['recent']
+        self.assertEqual([(r['rounds'], r['replay']) for r in recent], [(0, True), (1, False)])
+        self.assertEqual(recent[0]['request_id'], recent[1]['request_id'])
+        for sensitive in (b'PRIVATE-QUESTION', b'answer', b'private-replay-key', b'test-local-key-123'):
+            self.assertNotIn(sensitive, body)
+        self.backend.ask.assert_called_once()
+
+    def test_pruning_leaves_old_tombstones_untouched_and_other_scopes_intact(self):
+        journal = self.server.journal
+        with journal.db:
+            journal.db.executemany('INSERT INTO requests VALUES (?,?,?,?,?,?,?)',
+                [('default', 't', 't', 'old', 'completed', 0, None),
+                 ('other', 'x', 'x', 'old', 'completed', 0, '{}')])
+        before = journal.db.total_changes
+        journal.reserve('new', 'digest')
+        self.assertEqual(journal.db.total_changes - before, 1)
+        self.assertEqual(journal.db.execute("SELECT result FROM requests WHERE scope='other'").fetchone()[0], '{}')
+
     def test_crash_between_reservation_and_result_does_not_resend(self):
         payload = {'model': 'dot', 'messages': [{'role': 'user', 'content': 'hello'}]}
         parsed = parse_request(payload)
@@ -366,9 +397,9 @@ os._exit(0)  # Deliberately bypass finally blocks and SQLite close.
             with self.subTest(payload=str(payload)[:80]):
                 self.assertGreaterEqual(self.request(payload=payload)[0], 400)
         self.assertEqual(self.request(key='bad key')[0], 400)
-        self.assertEqual(self.request(headers={'Content-Type': 'text/plain'})[0], 415)
-        # Reject by declared size before uploading a large unread body (which
-        # can cause Windows to reset the socket when the server closes it).
+        # These headers fail before parsing. As in the duplicate-header tests,
+        # avoid a Windows TCP reset from closing a socket with an unread body.
+        self.assertEqual(self.request(payload=b'', headers={'Content-Type': 'text/plain'})[0], 415)
         self.assertEqual(self.request(payload=b'', headers={'Content-Length': str(MAX_BODY + 1)})[0], 413)
         self.backend.ask.assert_not_called()
 

@@ -1,24 +1,38 @@
 """Stateless Responses API text/function compatibility for local Codex clients."""
 import json
 
-from tool_bridge import BridgeError
+from tool_bridge import BridgeError, validate_arguments
 
 
-def structured_content(content):
+def _reject_nonfinite(_):
+    raise ValueError('Non-finite JSON constant')
+
+
+def structured_content(content, output_format=None):
     """Unwrap a non-executable parent envelope, never treat notices as JSON."""
     try:
-        value = json.loads(content)
-    except (ValueError, TypeError):
+        value = json.loads(content, parse_constant=_reject_nonfinite)
+    except (ValueError, TypeError, RecursionError):
         raise BridgeError('Structured response was not valid JSON.') from None
     if (isinstance(value, dict) and {'content', 'tool_calls'} <= value.keys()
             and set(value) <= {'bridge_id', 'content', 'tool_calls'}):
         if value['tool_calls'] != [] or not isinstance(value['content'], str):
             raise BridgeError('Structured output contains executable or invalid tool calls.')
         try:
-            json.loads(value['content'])
-        except (ValueError, TypeError):
+            content = value['content']
+            value = json.loads(content, parse_constant=_reject_nonfinite)
+        except (ValueError, TypeError, RecursionError):
             raise BridgeError('Structured envelope content was not valid JSON.') from None
-        return value['content']
+        if (isinstance(value, dict) and {'content', 'tool_calls'} <= value.keys()
+                and set(value) <= {'bridge_id', 'content', 'tool_calls'}):
+            raise BridgeError('Ambiguous nested output envelope.')
+    if output_format:
+        if output_format['type'] == 'json_object' and not isinstance(value, dict):
+            raise BridgeError('Expected a JSON object.')
+        if output_format['type'] == 'json_schema':
+            # Use the same local structural checks as function arguments.
+            # Clients still need a full validator for unsupported keywords.
+            validate_arguments(value, output_format['schema'])
     return content
 
 
@@ -76,6 +90,12 @@ def to_chat(payload):
         items = [{'role': 'user', 'content': items}]
     if not isinstance(items, list):
         raise BridgeError('input must be text or a message/item list.')
+    raw_tools = payload.get('tools')
+    if raw_tools is None:
+        raw_tools = []
+    if not isinstance(raw_tools, list):
+        raise BridgeError('tools must be a list.')
+    raw_tools = list(raw_tools)
     for item in items:
         if not isinstance(item, dict):
             raise BridgeError('Invalid input item.')
@@ -86,6 +106,10 @@ def to_chat(payload):
                 parts = content_parts(content)
                 content = parts if any(p['type'] == 'image_url' for p in parts) else ''.join(p['text'] for p in parts)
             messages.append({'role': item.get('role'), 'content': content})
+        elif kind == 'additional_tools':
+            if not isinstance(item.get('tools'), list):
+                raise BridgeError('additional_tools requires a list of tools.')
+            raw_tools.extend(item['tools'])
         elif kind in ('function_call', 'custom_tool_call'):
             arguments = item.get('arguments') if kind == 'function_call' else json.dumps({'input': item.get('input')})
             call_name = item.get('name')
@@ -115,11 +139,11 @@ def to_chat(payload):
         else:
             raise BridgeError('Unsupported input item type: ' + str(kind))
     tools, custom = [], {}
-    raw_tools = payload.get('tools') or []
-    if not isinstance(raw_tools, list):
-        raise BridgeError('tools must be a list.')
+    declarations = {}
     flattened = []
     for tool in raw_tools:
+        if isinstance(tool, dict) and '_namespace' in tool:
+            raise BridgeError('Use a namespace tool group for nested definitions.')
         if isinstance(tool, dict) and tool.get('type') in ('tool_search', 'web_search', 'web_search_preview'):
             # Optional discovery is not an executable function. The bridge
             # exposes every function schema actually supplied in this request;
@@ -131,7 +155,7 @@ def to_chat(payload):
             continue
         if isinstance(tool, dict) and tool.get('type') == 'namespace':
             namespace, nested = tool.get('name'), tool.get('tools')
-            if not isinstance(namespace, str) or not isinstance(nested, list):
+            if not isinstance(namespace, str) or not namespace or not isinstance(nested, list):
                 raise BridgeError('Invalid namespace tool group.')
             for inner in nested:
                 if not isinstance(inner, dict) or inner.get('type') not in ('function', 'custom'):
@@ -147,7 +171,7 @@ def to_chat(payload):
             fn = {k: tool[k] for k in ('name', 'description', 'parameters', 'strict') if k in tool}
         elif kind == 'custom':
             name = tool.get('name')
-            if not isinstance(name, str):
+            if not isinstance(name, str) or not isinstance(tool.get('description', ''), str):
                 raise BridgeError('Invalid custom tool name.')
             fn = {'name': name, 'description': tool.get('description', '') + '\nCustom tool input format: ' + json.dumps(tool.get('format', {})),
                   'parameters': {'type': 'object', 'properties': {'input': {'type': 'string'}},
@@ -155,12 +179,17 @@ def to_chat(payload):
         else:
             raise BridgeError('Unsupported tool type: ' + str(kind) + '; only client function/custom tools are supported.')
         native_name = fn.get('name')
+        if not isinstance(native_name, str) or not native_name:
+            raise BridgeError('Invalid client tool name.')
         namespace = tool.get('_namespace')
         if namespace:
             fn['name'] = namespace + '__' + str(native_name)
         alias = fn.get('name')
-        if not isinstance(alias, str) or alias in custom:
-            raise BridgeError('Invalid or duplicate tool name after namespace translation.')
+        if alias in declarations:
+            if json.dumps(declarations[alias], sort_keys=True) == json.dumps(tool, sort_keys=True):
+                continue
+            raise BridgeError('Conflicting tool declarations after namespace translation.')
+        declarations[alias] = tool
         custom[alias] = {'name': native_name, 'namespace': namespace, 'type': kind}
         tools.append({'type': 'function', 'function': fn})
     choice = payload.get('tool_choice')
@@ -186,7 +215,7 @@ def to_chat(payload):
     return chat, custom
 
 
-def from_chat(completion, custom):
+def from_chat(completion, custom, *, parallel_tool_calls=False):
     choice = completion['choices'][0]
     message, output = choice['message'], []
     rid = 'resp_' + completion['id'].removeprefix('chatcmpl-')
@@ -206,7 +235,7 @@ def from_chat(completion, custom):
         output.append(item)
     return {'id': rid, 'object': 'response', 'created_at': completion['created'], 'status': 'completed',
             'error': None, 'incomplete_details': None, 'model': completion['model'], 'output': output,
-            'usage': None, 'parallel_tool_calls': False}
+            'usage': None, 'parallel_tool_calls': parallel_tool_calls}
 
 
 def events(response):

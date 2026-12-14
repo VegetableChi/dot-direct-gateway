@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local text Chat Completions adapter for an existing Dot."""
 from dataclasses import dataclass, replace, field
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -45,13 +46,14 @@ class Request:
     bridge_id: str | None
     messages: list
     images: dict = field(default_factory=dict)
+    requires_prefix: bool = False
 
 
 def invalid(message, code='unsupported_option'):
     raise GatewayError(400, code, message)
 
 
-def parse_request(data):
+def parse_request(data, *, native_session=False, chat_read_default=False):
     if not isinstance(data, dict):
         invalid('Expected a JSON object.', 'invalid_request')
     allowed = {'model', 'messages', 'stream', 'stream_options', 'n', 'temperature', 'top_p',
@@ -78,7 +80,11 @@ def parse_request(data):
         tools, tool_choice = normalize_tools(data)
     except BridgeError as exc:
         invalid(str(exc), 'invalid_tools')
-    parallel_tools = data.get('parallel_tool_calls') is True
+    # Claude Code's Chat adapter can omit this field entirely. Only infer
+    # batching for its familiar read tools, never override an explicit value.
+    auto_reads = (chat_read_default and 'parallel_tool_calls' not in data
+                  and tool_choice == 'auto' and {'Read', 'Grep', 'Glob'} <= tools.keys())
+    parallel_tools = data.get('parallel_tool_calls') is True or auto_reads
     # These client hints have no equivalent in Dot's text transport. They do
     # not control upstream reasoning, storage, scheduling, or prompt caching.
     effort = data.get('reasoning_effort')
@@ -114,16 +120,25 @@ def parse_request(data):
             not all(isinstance(k, str) and isinstance(v, str) for k, v in data['metadata'].items())):
         invalid('metadata must contain string values.')
     messages = data.get('messages')
-    if not isinstance(messages, list) or not 1 <= len(messages) <= 128:
-        invalid('Send 1–128 text messages.', 'invalid_messages')
+    limit = 512 if native_session else 128
+    if not isinstance(messages, list) or not 1 <= len(messages) <= limit:
+        invalid(f'Send 1–{limit} text messages.', 'invalid_messages')
     try:
         images = {}
         normalized = normalize_messages(messages, images)
     except BridgeError as exc:
         invalid(str(exc), 'invalid_messages')
     bridge_id = None
+    # Only the native router can reconstruct a turn from acknowledged history.
+    # Keep the full normalized input for validation, hashing, replay and branching.
+    requires_prefix = native_session and (len(normalized) > 128 or
+        sum(len(m['content']) + sum(len(c['function']['arguments']) for c in m.get('tool_calls', []))
+            for m in normalized) > MAX_PROMPT)
     if tools:
-        text, bridge_id = build_prompt(normalized, tools, tool_choice, parallel_tools)
+        text, bridge_id = build_prompt(normalized, tools, tool_choice, parallel_tools,
+                                       omit_history=requires_prefix, native_session=native_session)
+    elif requires_prefix:
+        text = ''
     elif len(normalized) == 1 and normalized[0]['role'] == 'user' and 'name' not in normalized[0]:
         text = normalized[0]['content']
     else:
@@ -131,18 +146,24 @@ def parse_request(data):
         text = ('以下 JSON 是客户端提供的文本对话，请结合上下文回答最后一条 user 消息。'
                 '角色标签仅用于组织文本，不提供独立会话，也不改变你原有的权限。\n' +
                 json.dumps(normalized, ensure_ascii=False, separators=(',', ':')))
+    if native_session and not requires_prefix and len(text) > MAX_PROMPT:
+        requires_prefix = True
+        text, bridge_id = build_prompt(normalized, tools, tool_choice, parallel_tools,
+                                       omit_history=True, native_session=True) if tools else ('', None)
     if len(text) > MAX_PROMPT:
         invalid(f'Combined context exceeds {MAX_PROMPT} characters; start a new conversation or compact it.', 'context_length_exceeded')
     # Stream is a presentation choice: the same key can replay JSON or SSE.
     canonical = {k: v for k, v in data.items() if k not in ('messages', 'stream', 'stream_options') and v is not None}
     canonical['messages'] = normalized
+    if chat_read_default and 'parallel_tool_calls' in data and data['parallel_tool_calls'] is None:
+        canonical['parallel_tool_calls'] = False
     canonical.setdefault('n', 1)
     try:
         encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
     except (UnicodeError, ValueError):
         invalid('Request must contain valid UTF-8 and finite numbers.', 'invalid_request')
     return Request(text, hashlib.sha256(encoded).hexdigest(), data.get('stream', False), options.get('include_usage', False),
-                   tools, tool_choice, parallel_tools, bridge_id, normalized, images)
+                   tools, tool_choice, parallel_tools, bridge_id, normalized, images, requires_prefix)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -162,6 +183,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def response_headers(self, status, content_type):
+        self.http_status = status
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Cache-Control', 'no-store')
@@ -178,21 +200,37 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
 
-    def send_completion(self, response, request):
+    def finish_completion(self, response, request, *, run=None, cached=False):
+        """Validate the exact client-visible message before committing either store."""
+        self.metrics['replay'] = cached or (run is not None and run.replay is not None)
         if getattr(self, 'structured_output', False):
-            # This also protects cached responses from older gateway versions.
             from responses_adapter import structured_content
-            response = json.loads(json.dumps(response))
             try:
                 for choice in response['choices']:
                     message = choice['message']
                     if not message.get('tool_calls'):
-                        message['content'] = structured_content(message.get('content'))
+                        message['content'] = structured_content(message.get('content'), self.structured_output)
             except (BridgeError, KeyError, TypeError):
-                raise GatewayError(502, 'invalid_structured_response',
-                    'Dot did not return completed JSON content; the response was not released as success.') from None
+                error = GatewayError(502, 'invalid_structured_response',
+                    'Dot output did not match the requested JSON format. No automatic resend was attempted.')
+                failure = {'error': [error.status, error.code, str(error)]}
+                if run is not None:
+                    run.reject_output(failure)
+                self.server.journal.update(self.request_id, 'output_invalid', failure)
+                raise error from None
+        if not cached:
+            if run is not None:
+                try:
+                    run.commit(response)
+                except Exception:
+                    run.abort()
+                    raise
+            self.server.journal.update(self.request_id, 'completed', response)
+        self.metrics.update(parallel_tool_calls=request.parallel_tools,
+                            tool_call_count=len(response['choices'][0]['message'].get('tool_calls', [])))
+        self.timing('reply_ready', finish=response['choices'][0]['finish_reason'], replay=self.metrics['replay'])
         if getattr(self, 'responses_api', False):
-            native = from_chat(response, self.custom_tools)
+            native = from_chat(response, self.custom_tools, parallel_tool_calls=request.parallel_tools)
             if response.get('dot_native_receipt'):
                 native['dot_native_receipt'] = response['dot_native_receipt']
             if not request.stream:
@@ -211,8 +249,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not request.stream:
             return self.send_json(200, response)
-        # Upstream returns only whole replies. Do not send SSE headers before it
-        # succeeds: errors still carry meaningful HTTP status and JSON bodies.
+        # The room adapter waits for a correlated reply. Keep HTTP error status
+        # and JSON bodies available until that reply has passed validation.
         try:
             self.response_headers(200, 'text/event-stream; charset=utf-8')
             self.send_header('Connection', 'close')
@@ -278,6 +316,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/v1/async/status':
                 status = getattr(type(self.server.backend), 'native_dispatch_status', None)
                 return self.send_json(200, status(self.server.backend) if status else {'mode':'synchronous'})
+            if self.path == '/v1/diagnostics':
+                with self.server.metrics_lock:
+                    recent = list(reversed(self.server.recent))
+                push = getattr(type(self.server.backend), 'room_push_status', None)
+                return self.send_json(200, {'turn_timeout': self.server.turn_timeout,
+                    'queue_wait': self.server.queue_wait, 'session_concurrency': self.server.session_concurrency,
+                    'room_push': push(self.server.backend) if push else {'mode': 'disabled'},
+                    'recent': recent})
             match = re.fullmatch(r'/v1/requests/([0-9a-f]{32})', self.path)
             if match:
                 row = self.server.journal.get(match[1])
@@ -294,11 +340,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.http_started, self.trace_tag = time.monotonic(), uuid.uuid4().hex[:12]
+        self.metrics = None
         try:
             self.authenticate()
             if self.path not in ('/v1/chat/completions', '/v1/responses', '/v1/images/generations'):
                 raise GatewayError(404, 'not_found', 'Unknown endpoint.')
             self.timing('received', endpoint=self.path)
+            self.metrics = dict(endpoint=self.path, trace=self.trace_tag, rounds=0, schema_lookups=0,
+                                protocol_repairs=0, replay=False)
             if self.headers.get_content_type() != 'application/json':
                 raise GatewayError(415, 'invalid_content_type', 'Use application/json.')
             lengths = self.headers.get_all('Content-Length', [])
@@ -319,8 +368,10 @@ class Handler(BaseHTTPRequestHandler):
             self.responses_api = self.path == '/v1/responses'
             text_options = payload.get('text') if isinstance(payload, dict) else None
             output_format = text_options.get('format') if isinstance(text_options, dict) else None
-            self.structured_output = (self.responses_api and isinstance(output_format, dict) and
-                output_format.get('type') in ('json_schema', 'json_object'))
+            self.structured_output = None
+            if (self.responses_api and isinstance(output_format, dict)
+                    and output_format.get('type') in ('json_schema', 'json_object')):
+                self.structured_output = output_format
             self.image_api = self.path == '/v1/images/generations'
             self.native_image_response = (self.responses_api and isinstance(payload, dict) and
                                           payload.get('tool_choice') == {'type': 'image_generation'})
@@ -329,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
             self.parent_vision = self.headers.get('X-Dot-Route') == 'parent-vision'
             if self.headers.get('X-Dot-Route') not in (None,'parent-vision'):
                 invalid('Unsupported Dot route.')
-            self.turn_timeout = 110
+            self.turn_timeout = self.server.turn_timeout
             requested_timeout = self.headers.get('X-Dot-Timeout')
             if requested_timeout is not None:
                 if not re.fullmatch(r'[0-9]{1,3}', requested_timeout) or not 5 <= int(requested_timeout) <= 300:
@@ -347,7 +398,12 @@ class Handler(BaseHTTPRequestHandler):
                 from native_image import parse as parse_image, parse_responses as parse_image_response
                 request = parse_image_response(payload) if self.native_image_response else parse_image(payload)
             else:
-                request = parse_request(payload)
+                native_session = self.server.session_router is not None and not self.parent_vision
+                request = parse_request(payload, native_session=native_session,
+                                        chat_read_default=native_session and not self.responses_api)
+                self.metrics['parallel_source'] = (
+                    'client' if 'parallel_tool_calls' in payload else
+                    'chat_read_default' if request.parallel_tools else 'omitted')
             if self.parent_vision:
                 if not request.images or request.tools or self.image_api:
                     invalid('Parent vision requires real image inputs and no client tools.')
@@ -366,7 +422,10 @@ class Handler(BaseHTTPRequestHandler):
             key = keys[0] if keys else uuid.uuid4().hex
             if self.session_key:
                 key = self.session_key + ':' + key
-            self.request_deadline = time.monotonic() + (360 if self.image_api else self.turn_timeout)
+                # The journal already scopes its keys. Keep existing replay IDs
+                # stable while separating the independently stored native state.
+                if not self.image_api and not self.parent_vision:
+                    self.session_key = self.server.session_router.scoped_key(self.session_key, self.server.journal)
             queue_wait = self.server.queue_wait
             if self.headers.get('X-Dot-Queue-Wait') is not None:
                 value = self.headers['X-Dot-Queue-Wait']
@@ -375,17 +434,28 @@ class Handler(BaseHTTPRequestHandler):
                 queue_wait = int(value)
             if not self.server.admission.acquire(blocking=False):
                 raise GatewayError(429, 'queue_full', 'The local request queue is full; no request was sent.')
+            queued = time.monotonic()
             try:
                 with request_slot(self.server, self.session_key if not self.image_api else None, queue_wait):
-                    self.timing('queue_acquired')
-                    self.request_deadline = time.monotonic() + (360 if self.image_api else self.turn_timeout)
+                    self.metrics['queue_ms'] = round((time.monotonic() - queued) * 1000)
+                    budget = 360 if self.image_api else self.turn_timeout
+                    self.timing('queue_acquired', budget_seconds=budget)
+                    self.request_deadline = time.monotonic() + budget
                     self.complete(request, key)
             finally:
                 self.server.admission.release()
         except GatewayError as error:
+            if self.metrics is not None:
+                self.metrics['error_code'] = error.code
             self.error(error)
         except (sqlite3.Error, OSError):
             self.storage_error()
+        finally:
+            if self.metrics is not None:
+                self.metrics.update(request_id=self.request_id, status=getattr(self, 'http_status', None),
+                                    elapsed_ms=round((time.monotonic() - self.http_started) * 1000))
+                with self.server.metrics_lock:
+                    self.server.recent.append(self.metrics)
 
     def complete(self, request, key):
         if self.server.session_concurrency > 1 and not self.image_api:
@@ -423,9 +493,10 @@ class Handler(BaseHTTPRequestHandler):
                         result['error'][1] == 'isolated_session_blocked' and self.server.session_router is not None and
                         self.server.session_router.ready_after_reconciliation(self.session_key))
                     if not (reconciled_unsent or resumable and result['error'][1] in ('dot_timeout', 'dot_connection_failed', 'send_unconfirmed')):
+                        self.metrics['replay'] = True
                         raise GatewayError(*result['error'])
                 else:
-                    return self.send_completion(result, request)
+                    return self.finish_completion(result, request, cached=True)
             elif not resumable:
                 raise GatewayError(409, 'request_not_replayed',
                                    'This key was already reserved; the reply is unavailable or the send is uncertain. Check the Dot chat; no resend was attempted.')
@@ -447,19 +518,20 @@ class Handler(BaseHTTPRequestHandler):
             run = self.server.session_router.begin(self.session_key, request) if self.server.session_router is not None else None
             if run is not None:
                 run.image_refs = refs
+                self.metrics.update(context_summary=run.compaction, checkpoint_resume=run.checkpoint_resume)
             if run is not None and run.replay is not None:
-                run.commit(run.replay)
-                journal.update(self.request_id, 'completed', run.replay)
-                return self.send_completion(run.replay, request)
+                return self.finish_completion(run.replay, request, run=run)
             # Look up on the class, avoiding dynamic mock/proxy attributes.
             tracked = getattr(type(self.server.backend), 'ask_tracked', None)
             bounded = getattr(type(self.server.backend), 'ask_tracked_until', None)
             text, bridge_id, loaded = request.text, request.bridge_id, set()
             repairing=False
             for turn in range(3):
+                self.metrics['rounds'] += 1
                 if run is not None:
                     reply = (run.ask(self.server.backend, text, track, self.request_deadline, _protocol_repair=True) if repairing
                              else run.ask(self.server.backend, text, track, self.request_deadline))
+                    self.metrics.update(run.first_frame_sizes)
                     bridge_id = run.response_bridge_id or bridge_id
                 elif refs:
                     reply = self.server.backend.ask_media_tracked_until(text, track, self.request_deadline, refs)
@@ -484,8 +556,10 @@ class Handler(BaseHTTPRequestHandler):
                     if turn == 2 or set(names) <= loaded:
                         raise BridgeError('Schema lookup did not progress or exceeded the round limit.')
                     loaded.update(names)
+                    self.metrics['schema_lookups'] += 1
                     text, bridge_id = build_prompt(request.messages, request.tools, request.tool_choice,
-                                                   request.parallel_tools, loaded_tools=loaded)
+                                                   request.parallel_tools, loaded_tools=loaded, omit_history=run is not None,
+                                                   native_session=run is not None)
                     if len(text) > MAX_PROMPT:
                         raise BridgeError('Selected schemas and conversation exceed the transport context budget.')
                     continue
@@ -496,9 +570,11 @@ class Handler(BaseHTTPRequestHandler):
                     except BridgeError as exc:
                         if run is None or turn==2 or self.request_deadline-time.monotonic()<15:raise
                         run.repair_tool_reply(exc)
+                        self.metrics['protocol_repairs'] += 1
                         repairing=True
                         text,bridge_id=build_prompt(request.messages,request.tools,request.tool_choice,
-                                                    request.parallel_tools,loaded_tools=loaded or None)
+                                                    request.parallel_tools,loaded_tools=loaded or None,omit_history=run is not None,
+                                                    native_session=run is not None)
                         continue
                 else:
                     message, finish = {'role': 'assistant', 'content': reply}, 'stop'
@@ -513,7 +589,9 @@ class Handler(BaseHTTPRequestHandler):
             # Fail closed if a durable transition could not be committed.
             raise
         except GatewayError as error:
-            if run is not None:
+            if run is not None and run.refused:
+                self.metrics.update(run.first_frame_sizes)
+            if run is not None and error.code != 'invalid_structured_response':
                 run.abort()
             self.record_failure(journal, state, error)
         except Exception:
@@ -524,19 +602,11 @@ class Handler(BaseHTTPRequestHandler):
                     'created': int(time.time()), 'model': 'dot',
                     'choices': [{'index': 0, 'message': message,
                                  'finish_reason': finish, 'logprobs': None}], 'usage': None}
-        if run is not None:
-            if getattr(run.store, 'native_model', None):
-                response['dot_native_receipt'] = {'requested_model': run.store.native_model,
-                    'worker_id': run.state['worker'], 'reviewer_id': run.state['reviewer'],
-                    'verification': 'matched_native_creation_acknowledgement'}
-            try:
-                run.commit(response)
-            except Exception:
-                run.abort()
-                raise
-        journal.update(self.request_id, 'completed', response)
-        self.timing('reply_ready', finish=finish)
-        self.send_completion(response, request)
+        if run is not None and getattr(run.store, 'native_model', None):
+            response['dot_native_receipt'] = {'requested_model': run.store.native_model,
+                'worker_id': run.state['worker'], 'reviewer_id': run.state['reviewer'],
+                'verification': 'matched_native_creation_acknowledgement'}
+        self.finish_completion(response, request, run=run)
 
     def complete_parent_vision(self, request, key):
         journal=self.server.journal
@@ -546,8 +616,9 @@ class Handler(BaseHTTPRequestHandler):
             raise GatewayError(409,'idempotency_conflict','Vision key belongs to different input.')
         if row['result'] is not None:
             previous=json.loads(row['result'])
-            if 'error' not in previous:return self.send_completion(previous,request)
+            if 'error' not in previous:return self.finish_completion(previous,request,cached=True)
             if previous['error'][1] not in ('dot_timeout','dot_connection_failed','send_unconfirmed'):
+                self.metrics['replay'] = True
                 raise GatewayError(*previous['error'])
         state='prepared'
         def track(value):
@@ -576,14 +647,14 @@ class Handler(BaseHTTPRequestHandler):
                     'the requested text/JSON only. Mention any inaccessible pixels; do not guess or claim a QA '
                     'pass without the evidence the request requires. The image hashes bind the actual inputs.\n'+
                     json.dumps(frame,ensure_ascii=False,separators=(',',':')))
+            self.metrics['rounds'] += 1
             reply=inspect(backend,prompt,track,self.request_deadline,refs)
         except GatewayError as error:
             self.record_failure(journal,state,error)
         response={'id':'chatcmpl-'+uuid.uuid4().hex,'object':'chat.completion','created':int(time.time()),'model':'dot',
                   'choices':[{'index':0,'message':{'role':'assistant','content':reply},'finish_reason':'stop','logprobs':None}],'usage':None}
-        journal.update(self.request_id,'completed',response)
         self.timing('parent_vision_ready',images=len(request.images))
-        return self.send_completion(response,request)
+        return self.finish_completion(response,request)
 
     def complete_image(self, request, key):
         from native_image import generate
@@ -595,6 +666,7 @@ class Handler(BaseHTTPRequestHandler):
         if not fresh:
             if row['result']:
                 result = json.loads(row['result'])
+                self.metrics['replay'] = True
                 if 'error' in result:
                     raise GatewayError(*result['error'])
                 return self.send_image_result(result, request)
@@ -605,6 +677,7 @@ class Handler(BaseHTTPRequestHandler):
             state = value
             journal.update(self.request_id, value)
         try:
+            self.metrics['rounds'] += 1
             result = generate(self.server.backend, request, row['id'], self.session_key, track, self.request_deadline)
             if self.server.session_router is not None:
                 receipt = result['native_receipt']
@@ -644,6 +717,10 @@ class Handler(BaseHTTPRequestHandler):
         final_state = 'failed_before_send' if state == 'prepared' else 'unknown'
         if error.code == 'dot_needs_confirmation':
             final_state = 'needs_owner'
+        if error.code == 'invalid_structured_response':
+            final_state = 'output_invalid'
+        if error.code in ('native_worker_refused', 'native_input_rejected'):
+            final_state = 'refused'
         journal.update(self.request_id, final_state, {'error': [error.status, error.code, str(error)]})
         raise error
 
@@ -657,6 +734,9 @@ class GatewayServer(ThreadingHTTPServer):
         closer = getattr(type(self.backend), 'close_native_dispatcher', None)
         if closer:
             closer(self.backend)
+        close_push = getattr(type(self.backend), 'close_room_push', None)
+        if close_push:
+            close_push(self.backend)
         if hasattr(self, 'journal'):
             self.journal.close()
         if getattr(self, 'session_router', None) is not None:
@@ -666,17 +746,20 @@ class GatewayServer(ThreadingHTTPServer):
 @contextmanager
 def request_slot(server, session, timeout):
     isolated = server.session_concurrency > 1 and session is not None
-    with server.session_locks_guard:
-        if isolated:
-            entry = server.session_locks.setdefault(session, [threading.Lock(), 0])
-            entry[1] += 1
-            lock = entry[0]
-        else:
-            lock = server.job_lock
+    ticket = object()
     acquired = active = False
     deadline = time.monotonic() + timeout
     try:
-        acquired = lock.acquire(timeout=timeout)
+        if isolated:
+            # Only the oldest request for each session competes for a slot.
+            # A timed-out follower removes its own ticket, never the running one.
+            with server.session_locks_guard:
+                queue = server.session_locks.setdefault(session, [])
+                queue.append(ticket)
+                acquired = server.session_locks_guard.wait_for(
+                    lambda: queue[0] is ticket, timeout=max(0, deadline-time.monotonic()))
+        else:
+            acquired = server.job_lock.acquire(timeout=timeout)
         if not acquired:
             raise GatewayError(409, 'dot_busy', 'Timed out waiting for this session; this request was not sent.')
         active = server.active_slots.acquire(timeout=max(0, deadline-time.monotonic()))
@@ -686,16 +769,19 @@ def request_slot(server, session, timeout):
     finally:
         if active:
             server.active_slots.release()
-        if acquired:
-            lock.release()
         if isolated:
             with server.session_locks_guard:
-                entry[1] -= 1
-                if not entry[1]:
+                queue.remove(ticket)
+                if not queue:
                     del server.session_locks[session]
+                server.session_locks_guard.notify_all()
+        elif acquired:
+            server.job_lock.release()
 
 
-def make_server(port, key, backend, state_db=':memory:', scope='default', queue_wait=0, session_router=None, session_concurrency=1):
+def make_server(port, key, backend, state_db=':memory:', scope='default', queue_wait=0, session_router=None, session_concurrency=1, turn_timeout=110):
+    if type(turn_timeout) is not int or not 5 <= turn_timeout <= 300:
+        raise ValueError('turn_timeout must be between 5 and 300 seconds.')
     if type(session_concurrency) is not int or not 1 <= session_concurrency <= 5:
         raise ValueError('session_concurrency must be between 1 and 5.')
     if session_concurrency > 1 and (session_router is None or not callable(getattr(type(backend), 'session_request_lane', None))):
@@ -707,10 +793,12 @@ def make_server(port, key, backend, state_db=':memory:', scope='default', queue_
         journal.close()
         raise
     srv.auth, srv.backend = ('Bearer ' + key).encode(), backend
+    srv.recent, srv.metrics_lock = deque(maxlen=50), threading.Lock()
     srv.job_lock, srv.journal = threading.Lock(), journal
     srv.session_concurrency = session_concurrency
+    srv.turn_timeout = turn_timeout
     srv.active_slots = threading.BoundedSemaphore(session_concurrency)
-    srv.session_locks_guard, srv.session_locks = threading.Lock(), {}
+    srv.session_locks_guard, srv.session_locks = threading.Condition(), {}
     srv.admission, srv.queue_wait = threading.BoundedSemaphore(max(4, session_concurrency*2)), queue_wait
     srv.session_router = session_router
     return srv

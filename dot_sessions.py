@@ -15,7 +15,7 @@ import time
 import uuid
 
 from gateway import GatewayError
-from tool_bridge import reply_object
+from tool_bridge import PROMPT_BUDGET, reply_object
 
 
 def encoded(value):
@@ -24,6 +24,38 @@ def encoded(value):
 
 def digest(value):
     return hashlib.sha256(encoded(value).encode('utf-8')).hexdigest()
+
+
+def worker_refusal(cause):
+    if cause == 'invalid_prompt':
+        return GatewayError(422, 'native_input_rejected',
+                            'Dot 上游拒绝了输入（Invalid prompt），未执行新的客户端工具。'
+                            '已保留原会话，请检查输入后继续。')
+    return GatewayError(422, 'native_worker_refused',
+                        'Dot 报告工作 Agent 未接受本轮输入，具体原因未确认。未执行新的客户端工具。'
+                        '已保留原会话，请修改输入或继续下一轮。')
+
+
+def confirmed_refusal(reply, frame):
+    """Only a correlated, terminal refusal of an existing pair is safe to continue."""
+    if not isinstance(reply, dict) or frame.get('action') != 'append' or not frame.get('worker_id'):
+        return False
+    if (reply.get('status') != 'unsupported' or reply.get('reply', False) is not None
+            or reply.get('tool_calls') or reply.get('candidate') or reply.get('audit_receipt')
+            or reply.get('review_status') not in (None, 'audit_unavailable', 'audit_skipped')
+            or reply.get('review_reply') or type(reply.get('sequence')) is not int
+            or not frame.get('reviewer_id') or frame['worker_id'] == frame['reviewer_id']
+            or not all(reply.get(k) == frame[k] for k in (
+                'protocol', 'session', 'generation', 'sequence', 'worker_id', 'reviewer_id'))
+            or (frame.get('native_model') and reply.get('native_model') != frame['native_model'])):
+        return False
+    if 'reason_code' in reply or 'client_tool_executed' in reply:
+        return (reply.get('reason_code') in ('worker_refused', 'invalid_prompt')
+                and reply.get('client_tool_executed') is False)
+    # Exact legacy acknowledgements. Never infer non-execution from a keyword.
+    return reply.get('reason') in (
+        '原生 Worker 拒绝了本轮输入，未返回候选，也没有新的客户端工具执行。本轮未重派或替换 Worker；无候选可供审阅。',
+        '原生 Worker 拒绝了本轮输入，未返回候选。本轮未重派、替换或执行新工具；无候选可审。')
 
 
 def normalize_tool_pending_ack(reply, frame, bridge_id, tools):
@@ -174,6 +206,58 @@ def compaction_delta(row,request):
     return changed_context+messages[len(prior):]
 
 
+def turn_delta(row, request, hashes, refused=None):
+    """Check the acknowledged prefix before uploading images or replacing a branch."""
+    previous = json.loads(row['prefix']) if row else []
+    compact = compaction_delta(row, request)
+    resumed = checkpoint_resume_delta(row, request)
+    refused_prefix = json.loads(refused['prefix']) if refused else None
+    if compact is not None:
+        delta = compact
+    elif resumed is not None:
+        delta = resumed
+    elif refused_prefix and hashes[:len(refused_prefix)] == refused_prefix:
+        # A client may retain the rejected input or replace it. Never resend
+        # the rejected part of a retained history as a new task.
+        delta = request.messages[len(refused_prefix):]
+        if not delta:
+            raise worker_refusal(refused['cause'])
+    elif row and hashes[:len(previous)] == previous:
+        delta = request.messages[len(previous):]
+    else:
+        delta = None
+    if request.requires_prefix and (not previous or not row['worker'] or not row['reviewer']
+            or delta is None or len(delta) > 128 or len(encoded(delta)) > PROMPT_BUDGET):
+        raise GatewayError(400, 'context_length_exceeded',
+                           'Large histories require a verified native prefix and a bounded new turn. Compact this conversation.')
+    return delta, compact is not None, resumed is not None
+
+
+def result_calls(messages, result_ids, last_response):
+    """Only reference arguments that the same worker just produced, in its original order."""
+    if not result_ids:
+        return []
+    prior = {}
+    if last_response:
+        previous = json.loads(last_response)
+        if 'choices' in previous:
+            calls = previous['choices'][0]['message'].get('tool_calls', [])
+            prior = {call['id']: (index, call) for index, call in enumerate(calls)}
+    associations = []
+    for message in messages:
+        for call in message.get('tool_calls', []):
+            if call['id'] not in result_ids:
+                continue
+            fn = call['function']
+            if len(fn['arguments']) >= 512 and call['id'] in prior:
+                index, original = prior[call['id']]
+                if original == call:
+                    call = {'id': call['id'], 'type': 'function', 'function': {'name': fn['name']},
+                            'prior_call_index': index, 'arguments_sha256': digest(json.loads(fn['arguments']))}
+            associations.append(call)
+    return associations
+
+
 class DotSessions:
     def __init__(self, path, audit_every=3, review_gate=False, native_model=None):
         if not isinstance(audit_every, int) or not 1 <= audit_every <= 100:
@@ -213,6 +297,12 @@ class DotSessions:
             last_input TEXT, last_response TEXT, updated REAL NOT NULL)''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS native_worker_bindings (
             worker TEXT PRIMARY KEY, session TEXT NOT NULL, generation TEXT NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS refused_turns (
+            session TEXT NOT NULL, generation TEXT NOT NULL, sequence INTEGER NOT NULL,
+            input_digest TEXT NOT NULL, prefix TEXT NOT NULL, cause TEXT NOT NULL,
+            PRIMARY KEY(session,generation,sequence))''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS legacy_session_scopes (
+            session TEXT PRIMARY KEY, scope TEXT NOT NULL)''')
         self.db.execute('CREATE TABLE IF NOT EXISTS native_model_config (id INTEGER PRIMARY KEY, model TEXT NOT NULL)')
         configured = self.db.execute('SELECT model FROM native_model_config WHERE id=1').fetchone()
         requested = native_model or ''
@@ -248,6 +338,28 @@ class DotSessions:
             self.owner_file.close()
             self.owner_file = None
 
+    def scoped_key(self, client_key, journal):
+        """Separate native state without changing journal keys or old receipt IDs."""
+        scoped = digest(['native-session-v1', journal.scope, client_key])
+        with self.lock, self.db:
+            old = self.db.execute('SELECT last_input, pending_meta FROM dot_sessions WHERE session=?',
+                                  (client_key,)).fetchone()
+            if old is None:
+                return scoped
+            owner = self.db.execute('SELECT scope FROM legacy_session_scopes WHERE session=?',
+                                    (client_key,)).fetchone()
+            if owner is not None:
+                return client_key if owner['scope'] == journal.scope else scoped
+            # Do this BEFORE reserving the incoming request: a fresh reservation
+            # must never be evidence that a legacy worker belongs to this room.
+            pending = json.loads(old['pending_meta'] or '{}')
+            evidence = {v for v in (pending.get('input_digest'), old['last_input']) if v}
+            if not evidence or not all(journal.owns_legacy_input(v) for v in evidence):
+                raise GatewayError(409, 'legacy_session_scope_unverified',
+                                   'Cannot verify the earlier session scope. Check the original room and journal before continuing.')
+            self.db.execute('INSERT INTO legacy_session_scopes VALUES (?,?)', (client_key, journal.scope))
+            return client_key
+
     def can_resume(self, key, input_digest):
         with self.lock:
             row = self.db.execute('SELECT status,pending_meta FROM dot_sessions WHERE session=?', (key,)).fetchone()
@@ -259,6 +371,32 @@ class DotSessions:
             row = self.db.execute('SELECT status,worker,reviewer FROM dot_sessions WHERE session=?', (key,)).fetchone()
             return bool(row and row['status'] == 'active' and row['worker'] and row['reviewer'])
 
+    def record_refusal(self, state, sequence, input_digest, hashes, cause):
+        """Consume the receipt sequence, preserving the last successful client history."""
+        feedback = '上一轮工作 Agent 拒绝了输入，未交付任何候选，也未执行新工具。不要重试该输入，只处理本轮新增内容。'
+        with self.lock, self.db:
+            self.db.execute('INSERT INTO refused_turns VALUES (?,?,?,?,?,?)',
+                            (state['session'], state['generation'], sequence, input_digest, encoded(hashes), cause))
+            changed = self.db.execute('''UPDATE dot_sessions SET status='active', seq=?,
+                pending_meta=NULL, pending_feedback=?, updated=?
+                WHERE session=? AND generation=? AND seq=? AND status=? AND worker=? AND reviewer=?''',
+                (sequence, feedback, time.time(), state['session'], state['generation'], state['seq'],
+                 state['status'], state['worker'], state['reviewer'])).rowcount
+            if changed != 1:
+                raise sqlite3.IntegrityError('Session changed during refusal processing')
+        state.update(status='active', seq=sequence, pending_meta=None, pending_feedback=feedback)
+
+    def _prior_refusal(self, row, request):
+        if not row:
+            return None
+        refused = self.db.execute('''SELECT input_digest,prefix,cause FROM refused_turns
+            WHERE session=? AND generation=? AND (sequence=? OR input_digest=?)
+            ORDER BY input_digest=? DESC LIMIT 1''',
+            (row['session'], row['generation'], row['seq'], request.digest, request.digest)).fetchone()
+        if refused and refused['input_digest'] == request.digest:
+            raise worker_refusal(refused['cause'])
+        return refused
+
     def images_for_turn(self, key, request):
         from media import referenced_images
         if not request.images:
@@ -268,10 +406,8 @@ class DotSessions:
             if row and (row['status'] in ('pending', 'unknown', 'needs_owner', 'unsupported') or
                         row['last_input'] == request.digest and row['last_response']):
                 return {}
-            previous = json.loads(row['prefix']) if row else []
-            hashes = message_hashes(request.messages)
-            delta = request.messages[len(previous):] if row and hashes[:len(previous)] == previous else request.messages
-            return referenced_images(delta, request.images)
+            delta, _, _ = turn_delta(row, request, message_hashes(request.messages), self._prior_refusal(row, request))
+            return referenced_images(request.messages if delta is None else delta, request.images)
 
     def bind_native_image_pair(self, job_id, worker, reviewer):
         session = 'native-image:' + job_id
@@ -304,12 +440,12 @@ class DotSessions:
                 raise GatewayError(400, 'isolated_session_blocked',
                                    'The earlier native-agent delivery is not yet verified. No request was resent; its receipt must be recovered before continuing.')
             if row and row['last_input'] == request.digest and row['last_response']:
-                return Run(self, dict(row), request, [], json.loads(row['last_response']))
-            previous = json.loads(row['prefix']) if row else []
-            prefix_matches = row is not None and hashes[:len(previous)] == previous
-            compact=compaction_delta(row,request)
-            resumed=checkpoint_resume_delta(row,request)
-            if not prefix_matches and compact is None and resumed is None:
+                previous_result = json.loads(row['last_response'])
+                if 'error' in previous_result:
+                    raise GatewayError(*previous_result['error'])
+                return Run(self, dict(row), request, [], previous_result)
+            delta, compact, resumed = turn_delta(row, request, hashes, self._prior_refusal(row, request))
+            if delta is None:
                 # Editing, compaction, reset, and branching start a new empty
                 # child. Never rewrite history inside an unrelated existing one.
                 state = dict(session=key, generation=uuid.uuid4().hex, worker=None, reviewer=None,
@@ -327,9 +463,9 @@ class DotSessions:
                             :schema_hashes,:last_input,:last_response,:updated,:reviewer,:routing_hash,:client_hash,:pending_feedback,:pending_meta)''', state)
                 delta = request.messages
             else:
-                state, delta = dict(row), compact if compact is not None else resumed if resumed is not None else request.messages[len(previous):]
-            run=Run(self,state,request,delta,None);run.compaction=compact is not None
-            run.checkpoint_resume=resumed is not None
+                state = dict(row)
+            run = Run(self, state, request, delta, None)
+            run.compaction, run.checkpoint_resume = compact, resumed
             return run
 
     def save(self, state):
@@ -351,6 +487,8 @@ class Run:
         self.store, self.state, self.request = store, state, request
         self.delta, self.replay, self.first = delta, replay, True
         self.notice = None
+        self.refused = False
+        self.first_frame_sizes = {}
         self.image_refs = {}
         self.recovering, self.response_bridge_id = False, None
         self.compaction=False
@@ -429,8 +567,9 @@ class Run:
         # Client-generated call IDs do not exist in the worker's raw envelope.
         # Include only the call records needed to identify newly returned results.
         result_ids = {m['tool_call_id'] for m in frame['messages_delta'] if m['role'] == 'tool'}
-        frame['tool_result_calls'] = [call for m in self.request.messages if m['role'] == 'assistant'
-                                      for call in m.get('tool_calls', []) if call['id'] in result_ids]
+        previous = (self.state['last_response'] if frame['action'] == 'append'
+                    and not self.compaction and not self.checkpoint_resume else None)
+        frame['tool_result_calls'] = result_calls(self.request.messages, result_ids, previous)
         frame['audit_id'] = digest([frame['session'], frame['generation'], sequence])
         frame['audit_due'] = (_candidate is not None or sequence % self.store.audit_every == 0)
         if self.compaction:frame['audit_due']=False
@@ -506,7 +645,12 @@ class Run:
             "Keep schemas only while names stay in the catalog. Return JSON protocol,session,generation,"
             "sequence,status,worker_id,reviewer_id,review_status,review_reply,reply,audit_receipt,audit_updates. "
             "status=ok requires real pair IDs and worker's verbatim nonempty reply. tool_pending may "
-            "have null review_reply. Unsupported native operations may use unsupported/needs_owner; "
+            "have null review_reply. Only for a definitive worker refusal on APPEND with no candidate "
+            "and no new client tool executed, return the full matching envelope with status=unsupported, "
+            "reason_code=worker_refused (invalid_prompt only for an explicit upstream Invalid prompt error), "
+            "client_tool_executed=false, reply=null, review_status=audit_skipped, "
+            "review_reply=null and audit_receipt=null. Never retry the refused input. "
+            "Unsupported native operations may use unsupported/needs_owner; "
             "ordinary review objections MUST NOT use a missing-agent error or lock the conversation.\n")
         routing_hash = digest(policy)
         client_hash = digest(re.sub(r'"bridge_id":"[a-f0-9]{32}"', '"bridge_id":"CURRENT"', instructions))
@@ -517,6 +661,10 @@ class Run:
             if match:
                 frame['response_bridge_id'] = match[1]
                 frame['request_instructions'] = 'Use retained client rules. Return JSON with bridge_id=' + match[1] + '; content and tool_calls. No markdown.'
+        if any('prior_call_index' in call for call in frame['tool_result_calls']):
+            frame['request_instructions'] += (
+                ' Match tool results by id. prior_call_index is zero-based in your previous tool_calls array. '
+                'Reuse those arguments for context only. Do not repeat the calls.')
         bootstrapping = self.state['routing_hash'] != routing_hash
         header = policy if bootstrapping else (
             'DOT_SESSION_V4 ref=' + frame['protocol_ref'] + '. Exact existing pair only; delta once. '
@@ -524,7 +672,10 @@ class Run:
             'review_candidate: synchronous approval. Return the retained JSON envelope. '
             'Unknown refs: needs_owner without delivery. No host tools or shared fallback.')
         control = header + '\n' + encoded(frame)
-        if len(control) > 100000:
+        if not self.first_frame_sizes:
+            self.first_frame_sizes = dict(control_chars=len(control), schema_chars=len(encoded(updates)),
+                                          delta_chars=len(encoded(frame['messages_delta'])))
+        if len(control) > PROMPT_BUDGET:
             raise GatewayError(400, 'isolated_context_too_large',
                                'The child-session delta and metadata exceed the transport budget; no control request was sent.')
         if not self.recovering:
@@ -570,6 +721,16 @@ class Run:
                 reply = json.loads(raw_reply)
             except ValueError:
                 reply = None
+            # Validate the original fields before the compatibility path supplies
+            # defaults. A refusal is terminal for this input, not an uncertain send.
+            if not self.store.review_gate and confirmed_refusal(reply, frame):
+                cause = reply.get('reason_code', 'worker_refused')
+                self.store.record_refusal(self.state, sequence, self.request.digest,
+                                          message_hashes(self.request.messages), cause)
+                self.refused = True
+                self.first_frame_sizes.update(refusal_cause=cause, refusal_sequence=sequence,
+                    refusal_tool_results=len(result_ids), refusal_audit_due=frame['audit_due'])
+                raise worker_refusal(cause)
             if not self.store.review_gate and not isinstance(reply, dict) and self.state['worker'] and self.state['reviewer']:
                 parent_notice = raw_reply or '上游本轮没有返回正文。会话仍可继续。'
                 reply = {k: frame[k] for k in ('protocol', 'session', 'generation', 'sequence')}
@@ -752,6 +913,15 @@ class Run:
         self.store.save(self.state)
         return self.notice
 
+    def reject_output(self, failure):
+        # Delivery is known. Retain the input and the failure for retries, but
+        # do not add an assistant message the client never received.
+        self.state.update(prefix=encoded(message_hashes(self.request.messages)),
+                          conversation_prefix=encoded(message_hashes(conversation(self.request.messages))),
+                          last_input=self.request.digest, last_response=encoded(failure),
+                          summary_checkpoint=None, status='active')
+        self.store.save(self.state)
+
     def commit(self, response):
         assistant = response['choices'][0]['message']
         if not self.state.get('goal_prefix'):
@@ -770,6 +940,10 @@ class Run:
         self.store.save(self.state)
 
     def abort(self):
+        # Local preflight errors precede the durable pending barrier. The last
+        # confirmed turn is still usable, including after an oversized delta.
+        if self.refused or (self.first and self.state['status'] == 'active'):
+            return
         if self.state['status'] in ('active', 'pending'):
             self.state['status'] = 'unknown'
             self.store.save(self.state)

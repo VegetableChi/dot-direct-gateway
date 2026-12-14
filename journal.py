@@ -51,6 +51,8 @@ class Journal:
                 scope TEXT NOT NULL, key_hash TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
                 digest TEXT NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL,
                 result TEXT, PRIMARY KEY(scope, key_hash))''')
+            self.db.execute('''CREATE INDEX IF NOT EXISTS live_results
+                ON requests(scope, updated DESC, id DESC) WHERE result IS NOT NULL''')
             # Exclusive scope ownership means no previous handler can still run.
             self.db.execute("UPDATE requests SET state='unknown' WHERE scope=? AND state IN ('sending', 'sent_waiting')", (scope,))
             self.db.execute("UPDATE requests SET state='failed_before_send' WHERE scope=? AND state='prepared'", (scope,))
@@ -58,6 +60,14 @@ class Journal:
         except Exception:
             self.close()
             raise
+
+    def owns_legacy_input(self, digest):
+        """Only used once when an old session has no persisted scope."""
+        with self.lock:
+            scopes = self.db.execute("""SELECT DISTINCT scope FROM requests WHERE digest=?
+                AND state NOT IN ('prepared', 'failed_before_send') LIMIT 2""",
+                                     (digest,)).fetchall()
+            return len(scopes) == 1 and scopes[0]['scope'] == self.scope
 
     def reserve(self, key, digest):
         key_hash = hashlib.sha256(key.encode()).hexdigest()
@@ -75,12 +85,12 @@ class Journal:
     def _prune(self):
         # Keep lightweight tombstones forever. Expiring a reply must never allow
         # an old key to cause a second send, especially after an uncertain send.
-        self.db.execute('UPDATE requests SET result=NULL WHERE scope=? AND updated<?',
+        self.db.execute('UPDATE requests SET result=NULL WHERE scope=? AND result IS NOT NULL AND updated<?',
                         (self.scope, time.time() - RESULT_TTL))
-        self.db.execute('''UPDATE requests SET result=NULL WHERE scope=? AND id IN
-            (SELECT id FROM requests WHERE scope=? AND result IS NOT NULL
+        self.db.execute('''UPDATE requests SET result=NULL WHERE rowid IN
+            (SELECT rowid FROM requests WHERE scope=? AND result IS NOT NULL
              ORDER BY updated DESC, id DESC LIMIT -1 OFFSET ?)''',
-                        (self.scope, self.scope, RESULT_LIMIT))
+                        (self.scope, RESULT_LIMIT))
 
     def update(self, request_id, state, result=None):
         with self.lock, self.db:

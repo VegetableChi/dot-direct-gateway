@@ -11,7 +11,7 @@ import unittest
 from direct import RoomLane
 from gateway import GatewayError
 from dot_sessions import DotSessions
-from gateway import make_server
+from gateway import make_server, request_slot
 from test_dot_sessions import Master
 from test_direct import Fixture, backend
 
@@ -38,10 +38,15 @@ class ParallelMaster(Master):
 
 
 class SessionConcurrencyTests(unittest.TestCase):
-    def serve(self, master, concurrency=2):
+    def assert_sessions_released(self, server):
+        # The client may finish reading before the handler exits request_slot.
+        with server.session_locks_guard:
+            self.assertTrue(server.session_locks_guard.wait_for(lambda: not server.session_locks, timeout=1))
+
+    def serve(self, master, concurrency=2, turn_timeout=110):
         store = DotSessions(':memory:')
         server = make_server(0, 'fixture-local-key', master, session_router=store,
-                             session_concurrency=concurrency, queue_wait=2)
+                             session_concurrency=concurrency, queue_wait=2, turn_timeout=turn_timeout)
         thread = threading.Thread(target=server.serve_forever, args=(.01,))
         thread.start()
         self.addCleanup(thread.join)
@@ -76,7 +81,7 @@ class SessionConcurrencyTests(unittest.TestCase):
         self.assertEqual(len({r['worker'] for r in rows}), 5)
         self.assertEqual(len({r['reviewer'] for r in rows}), 5)
         self.assertTrue(all(r['status'] == 'active' for r in rows))
-        self.assertEqual(server.session_locks, {})
+        self.assert_sessions_released(server)
 
     def test_duplicate_session_turn_waits_then_replays_without_second_dispatch(self):
         master = ParallelMaster(1)
@@ -95,6 +100,87 @@ class SessionConcurrencyTests(unittest.TestCase):
             release.set()
             self.assertEqual(first.result(), second.result())
         self.assertEqual(master.calls, 1)
+        self.assert_sessions_released(server)
+
+    def test_three_way_timeout_and_late_reply_recover_only_original_turn(self):
+        class Room(Fixture):
+            def __init__(self):
+                super().__init__()
+                self.guard = threading.Lock()
+                self.replies = {}
+                self.arrived = threading.Barrier(3)
+                self.release = threading.Event()
+
+            def route(self, method, path, raw):
+                if method == 'POST':
+                    data = json.loads(raw)
+                    nonce, wire = data['request_id'], data['content']['text']
+                    label = json.loads(wire.rsplit('\n', 1)[-1])['messages_delta'][-1]['content']
+                    reply = json.loads(Master().ask(wire))
+                    reply['reply'] = label
+                    with self.guard:
+                        self.posts += 1
+                        self.replies[label] = dict(id='answer-'+nonce, role='assistant',
+                            account_user_id='dot-test', reply_to={'message_id': 'sent-'+nonce},
+                            content={'text': 'DOTGW-'+nonce+'\n'+json.dumps(reply)})
+                    self.arrived.wait(3)
+                    return 200, dict(id='sent-'+nonce, request_id=nonce, account_user_id='owner-test')
+                if path.endswith('messages?limit=32'):
+                    with self.guard:
+                        return 200, {'items': [v for k, v in self.replies.items()
+                                               if k != 'slow' or self.release.is_set()]}
+                return super().route(method, path, raw)
+
+        room = Room()
+        client = backend(room, timeout=.8)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        client.room_lane_path = Path(temp.name)/'room.lock'
+        client.outbound_path = Path(temp.name)/'outbound.sqlite3'
+        server = self.serve(client, 3)
+        def turn(label):
+            return self.request(server, label, label, 'same-key')
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            results = dict(zip(('slow','a','b'), pool.map(turn, ('slow','a','b'))))
+        self.assertEqual(results['slow'][0], 504, results)
+        for label in ('a','b'):
+            status, data = results[label]
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data['choices'][0]['message']['content'], label)
+            self.assertEqual(turn(label), results[label])
+        room.release.set()
+        status, data = turn('slow')
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data['choices'][0]['message']['content'], 'slow')
+        self.assertEqual(room.posts, 3)
+        self.assert_sessions_released(server)
+
+    def test_session_fifo_skips_expired_ticket_and_does_not_hold_capacity(self):
+        server = self.serve(ParallelMaster(), 3)
+        order = []
+        def run(label):
+            with request_slot(server, 'busy', 2):
+                order.append(label)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            with request_slot(server, 'busy', 0):
+                first = pool.submit(run, 'first')
+                deadline = time.monotonic()+1
+                while time.monotonic() < deadline:
+                    with server.session_locks_guard:
+                        if len(server.session_locks['busy']) == 2:
+                            break
+                    time.sleep(.005)
+                self.assertEqual(len(server.session_locks['busy']), 2)
+                with self.assertRaises(GatewayError) as error:
+                    with request_slot(server, 'busy', 0):
+                        self.fail('occupied session admitted a second turn')
+                self.assertEqual(error.exception.code, 'dot_busy')
+                second = pool.submit(run, 'second')
+                with request_slot(server, 'other', 0), request_slot(server, 'third', 0):
+                    self.assertEqual(order, [])
+            first.result()
+            second.result()
+        self.assertEqual(order, ['first', 'second'])
         self.assertEqual(server.session_locks, {})
 
     def test_direct_session_lanes_overlap_and_nested_calls_keep_the_session_lane(self):
@@ -123,13 +209,15 @@ class SessionConcurrencyTests(unittest.TestCase):
                 self.remaining = deadline-time.monotonic()
                 return self.ask(text)
         master=BudgetMaster(1)
-        server=self.serve(master)
+        server=self.serve(master, turn_timeout=300)
+        self.assertEqual(self.request(server,'default','test default','0')[0], 200)
+        self.assertTrue(298 < master.remaining <= 300)
         status, data=self.request(server,'budget','test budget','1',{'X-Dot-Timeout':'180'})
         self.assertEqual(status,200,data)
         self.assertTrue(178 < master.remaining <= 180)
         for value in ['0','301','wrong']:
             self.assertEqual(self.request(server,'invalid','do not send',value,{'X-Dot-Timeout':value})[0],400)
-        self.assertEqual(master.calls,1)
+        self.assertEqual(master.calls,2)
 
     def test_direct_correlates_overlapping_native_replies_in_reverse_order(self):
         fixture = Fixture()

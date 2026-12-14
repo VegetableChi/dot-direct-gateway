@@ -27,6 +27,14 @@ def fingerprint(value):
     return hashlib.sha256(encoded(value).encode()).hexdigest()
 
 
+def verified_model(frame, receipt):
+    expected = frame.get('native_model')
+    if expected and receipt.get('native_model') != expected:
+        raise GatewayError(502, 'native_model_unverified',
+                           'Native pair model receipt is missing or mismatched. No task was repeated.')
+    return receipt.get('native_model') if expected else None
+
+
 def object_reply(text):
     text=text.strip()
     if text.startswith('```') and text.endswith('```'):
@@ -187,14 +195,19 @@ class NativeDispatcher:
         with self.condition:
             row=self.row(key)
             if row is None:
+                if frame.get('resume_only'):
+                    raise GatewayError(409, 'native_async_receipt_missing',
+                                       'Original async job unavailable in this scope. No task was dispatched.')
                 now=time.time()
                 with self.db:
                     self.db.execute('INSERT INTO async_jobs (id,identity,status,ack,result,bridge,created,updated) VALUES (?,?,\'queued\',NULL,NULL,?,?,?)',
                                     (key,encoded(identity),bridge,now,now))
-                    self.update(key,metadata=encoded({k:frame[k] for k in ('action','worker_id','reviewer_id','audit_due','audit_id','context_summary','checkpoint_resume') if k in frame}))
+                    self.update(key,metadata=encoded({k:frame[k] for k in ('action','worker_id','reviewer_id','audit_due','audit_id','context_summary','checkpoint_resume','native_model') if k in frame}))
                 row=self.row(key)
             if row['identity']!=encoded(identity):
                 raise GatewayError(409,'native_async_conflict','Async identity belongs to different input.')
+            if json.loads(row['metadata'] or '{}').get('native_model') != frame.get('native_model'):
+                raise GatewayError(409, 'native_async_model_conflict', 'Stored native job model differs from this request.')
             if row['result'] is not None:
                 return row['result'],row['bridge']
             if row['status'] in ('failed','retired','unverified'):
@@ -294,7 +307,13 @@ class NativeDispatcher:
         with self.condition:
             payload['resume_only']=self.row(key)['status']!='queued'
             self.update(key,status='dispatching')
-        text=DISPATCH_POLICY+encoded(payload)
+        policy = DISPATCH_POLICY
+        if f.get('native_model'):
+            payload['native_model'] = f['native_model']
+            policy += ('For create_pair set the model argument of BOTH actual creation calls to native_model. '
+                       'For append retain the same pair. Include native_model in the receipt only if both '
+                       'models were confirmed. If unavailable return unsupported. Never infer from the request.\n')
+        text=policy+encoded(payload)
         if len(text)>100000:
             raise GatewayError(400,'isolated_context_too_large','Async native dispatch exceeds the transport budget; no control request was sent.')
         control_deadline=max(request['deadline'],time.monotonic()+120) if payload['resume_only'] else request['deadline']
@@ -307,6 +326,7 @@ class NativeDispatcher:
             raise GatewayError(502,'native_async_bad_ack','Native dispatch acknowledgement did not match the job.')
         if result.get('status')!='accepted':
             raise GatewayError(400,'native_async_unsupported','Dot could not dispatch a native pair: '+str(result.get('reason') or 'unavailable')[:500])
+        verified_model(f, result)
         worker,reviewer=result.get('worker_id'),result.get('reviewer_id')
         if not all(isinstance(x,str) and re.fullmatch(r'[A-Za-z0-9_./:-]{1,240}',x) for x in (worker,reviewer)) or worker==reviewer:
             raise GatewayError(502,'native_async_bad_ack','Dispatch did not return distinct real native IDs.')
@@ -364,6 +384,9 @@ class NativeDispatcher:
             try:
                 if any(value.get(k)!=ack[k] for k in ('worker_id','reviewer_id')):
                     raise GatewayError(502,'native_async_crossed_result','Result belongs to a different native pair.')
+                model = verified_model(f, ack)
+                if 'native_model' in value:
+                    verified_model(f, value)
                 status=value.get('status')
                 if status=='pending':
                     continue
@@ -393,6 +416,8 @@ class NativeDispatcher:
                             self._bound_collection_failure(key,req,row)
                             continue
                 outer={k:f[k] for k in ('protocol','session','generation','sequence')}
+                if model:
+                    outer['native_model'] = model
                 outer.update(status='ok',worker_id=ack['worker_id'],reviewer_id=ack['reviewer_id'],reply=value['reply'],
                              review_status=value.get('review_status') or 'audit_unavailable',
                              review_reply=value.get('review_reply') or 'No background audit receipt was available.',
@@ -405,6 +430,9 @@ class NativeDispatcher:
                     self.condition.notify_all()
             except GatewayError as error:
                 with self.condition:
+                    if error.code == 'native_model_unverified':
+                        self._block_model_mismatch(key, req, error)
+                        continue
                     if error.code not in ('native_continuation_unverified',) and req.get('failures',0)>=2 and time.time()-row['created']>=120:
                         req['deadline']=time.monotonic()-self.orphan_grace-1
                         self.update(key,lease_until=time.time()-self.orphan_grace-1)
@@ -481,6 +509,8 @@ class NativeDispatcher:
             'Return JSON protocol=DOT_NATIVE_ASYNC_V1,action=recover,job_id,worker_id,reviewer_id,'
             'status=completed|pending|unavailable,reply (actual full verbatim worker final string or null),reason. '
             'completed requires an actual final answer for the current bridge, not merely agent existence.\n')
+        if f.get('native_model'):
+            policy += 'Report native_model only from verified model evidence for both original agents.\n'
         value=self._control(policy+encoded(frame),time.monotonic()+60)
         if value.get('protocol')!='DOT_NATIVE_ASYNC_V1' or value.get('action')!='recover' or any(value.get(k)!=frame[k] for k in ('job_id','worker_id','reviewer_id')):
             raise GatewayError(502,'native_recovery_mismatch','Recovered result does not match the exact native job/pair.')
@@ -494,6 +524,9 @@ class NativeDispatcher:
             raise GatewayError(502,'native_recovery_stale','Native event belongs to another client turn; no tool was released.')
         ack={'worker_id':f['worker_id'],'reviewer_id':f['reviewer_id'],'job_id':key,'status':'accepted','recovered_from_final_event':True}
         outer={k:f[k] for k in ('protocol','session','generation','sequence')}
+        model = verified_model(f, value)
+        if model:
+            ack['native_model'] = outer['native_model'] = model
         outer.update(status='ok',worker_id=f['worker_id'],reviewer_id=f['reviewer_id'],reply=value['reply'],
             review_status='audit_unavailable',review_reply='Recovered original worker final event; no client action was repeated.',
             audit_receipt=None,audit_updates=[],schemas_delivered=json.loads(row['metadata'] or '{}').get('schemas_delivered',[]))
@@ -547,6 +580,11 @@ class NativeDispatcher:
             self.condition.notify_all()
         print('Native dispatch timing: '+encoded({'event':'retired','job':key,'verified':True}),file=sys.stderr,flush=True)
 
+    def _block_model_mismatch(self, key, request, error):
+        request.update(error=error, blocked_permanent=True)
+        self.update(key, status='unverified', error=encoded([error.status, error.code, str(error)]))
+        self.condition.notify_all()
+
     def _loop(self):
         while True:
             with self.condition:
@@ -593,6 +631,9 @@ class NativeDispatcher:
                 with self.condition:
                     for key,request,row in affected:
                         if self.row(key)['result'] is not None:continue
+                        if safe.code == 'native_model_unverified':
+                            self._block_model_mismatch(key, request, safe)
+                            continue
                         request['error']=safe
                         request['failures']=request.get('failures',0)+1
                         request['retry_at']=time.monotonic()+min(30,max(.1,self.poll_interval)*2**min(request['failures'],4))

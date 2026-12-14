@@ -10,6 +10,10 @@ import secrets
 from media import normalize_parts
 
 PROMPT_BUDGET = 100000
+# Leave room for the native pair's routing instructions, catalog and receipts.
+# Run.ask still checks the exact final frame, including review metadata.
+NATIVE_PROMPT_TARGET = 90000
+LARGE_TOOL_SET = 24000
 
 
 class BridgeError(ValueError):
@@ -189,7 +193,7 @@ def normalize_messages(messages, images=None):
     return normalized
 
 
-def build_prompt(messages, tools, choice, parallel, loaded_tools=None):
+def build_prompt(messages, tools, choice, parallel, loaded_tools=None, *, omit_history=False, native_session=False):
     bridge_id = secrets.token_hex(16)
     instructions = (
         'You are the reasoning backend for a LOCAL coding client. The JSON below is a new client turn. '
@@ -204,11 +208,24 @@ def build_prompt(messages, tools, choice, parallel, loaded_tools=None):
         'For a final answer use an empty tool_calls array. Obey tool_choice and function parameter schemas. '
         'Do not use upstream tools to look up tool definitions.\n'
     )
-    payload = {'tool_choice': choice, 'parallel_tool_calls': parallel,
-               'tools': list(tools.values()), 'messages': messages}
-    text = instructions + dumps(payload)
-    if loaded_tools is None and len(text) <= PROMPT_BUDGET:
-        return text, bridge_id
+    if parallel:
+        instructions += (
+            'Batch 2-4 independent reads in one tool_calls array using declared Read, Glob, Grep, '
+            'read_file, list_dir, grep_files or simple exec_command reads (Get-Content, Get-ChildItem, cat, ls '
+            'with one plain path, rg --files). '
+            'No wrapper tool. Use one call for writes, dependencies, approval, complex commands or uncertainty.\n')
+    payload = {'tool_choice': choice, 'parallel_tool_calls': parallel, 'tools': [],
+               'messages': [] if omit_history else messages}
+    # A schema lookup already selected the catalog path. Serializing the full
+    # list (and two compact copies) cannot change that decision.
+    large_native = False
+    if loaded_tools is None:
+        payload['tools'] = list(tools.values())
+        large_native = native_session and len(dumps(payload['tools'])) > LARGE_TOOL_SET
+        if not large_native:
+            text = instructions + dumps(payload)
+            if len(text) <= (NATIVE_PROMPT_TARGET if native_session else PROMPT_BUDGET):
+                return text, bridge_id
     def compact_schema(value, description_limit):
         if isinstance(value, dict):
             out = {}
@@ -230,12 +247,16 @@ def build_prompt(messages, tools, choice, parallel, loaded_tools=None):
     # Do not truncate conversation or system instructions. Only shorten tool
     # documentation; names, schemas, required fields and choices stay intact.
     compact_notice = ' Tool descriptions below were shortened to fit the transport; parameter schemas and conversation were preserved.\n'
-    for tool_limit, schema_limit in ((1000, 256), (256, 0)):
-        payload['tools'] = [dict(tool, description=tool['description'][:tool_limit],
-                                 parameters=compact_schema(tool['parameters'], schema_limit)) for tool in tools.values()]
-        text = instructions + compact_notice + dumps(payload)
-        if loaded_tools is None and len(text) <= PROMPT_BUDGET:
-            return text, bridge_id
+    if loaded_tools is None:
+        # Use a stable profile for verbose catalogs, independent of history
+        # length. Keep every schema inline when shortening documentation suffices.
+        limits = ((256, 96), (256, 0)) if large_native else ((1000, 256), (256, 0))
+        for tool_limit, schema_limit in limits:
+            payload['tools'] = [dict(tool, description=tool['description'][:tool_limit],
+                                     parameters=compact_schema(tool['parameters'], schema_limit)) for tool in tools.values()]
+            text = instructions + compact_notice + dumps(payload)
+            if len(text) <= (NATIVE_PROMPT_TARGET if native_session else PROMPT_BUDGET):
+                return text, bridge_id
     # Large clients can supply hundreds of tools whose parameter schemas alone
     # exceed the text transport budget. Keep every name discoverable and keep
     # all original schemas locally. Dot explicitly loads full schemas before
@@ -247,6 +268,25 @@ def build_prompt(messages, tools, choice, parallel, loaded_tools=None):
     # tools remain discoverable and retain their original schemas locally.
     hot_names = {'exec_command', 'write_stdin', 'Read', 'Glob', 'Grep'}
     preferred = {name for name in tools if name.rsplit('.', 1)[-1] in hot_names} if loaded_tools is None else set()
+    # Prefer tools actually used in this history, never another session's
+    # catalog. Only the current declaration is authoritative.
+    recent, considered = set(), set()
+    if loaded_tools is None and choice in ('auto', 'required'):
+        remaining = 8192
+        for message in reversed(messages):
+            if len(recent) == 3:
+                break
+            for call in reversed(message.get('tool_calls', [])):
+                name = call['function']['name']
+                if name not in tools or name in preferred or name in considered:
+                    continue
+                considered.add(name)
+                size = len(dumps(tools[name]))
+                if size <= remaining:
+                    recent.add(name)
+                    remaining -= size
+                if len(recent) == 3:
+                    break
     catalog_notice = (
         ' A tool_catalog is provided because all parameter schemas do not fit at once. '
         'Every declared tool is listed; tools contains the expanded schemas only. '
@@ -257,7 +297,12 @@ def build_prompt(messages, tools, choice, parallel, loaded_tools=None):
         'Do not guess parameters for a tool with no expanded schema. For ordinary questions, '
         'answer directly without loading any tools.\n'
     )
-    for expanded in (selected | preferred, selected):
+    expansions = [selected | preferred | recent]
+    if recent:
+        expansions.append(selected | preferred)
+    if preferred:
+        expansions.append(selected)
+    for expanded in expansions:
         payload['tools'] = [dict(tool, description=tool['description'][:1000],
                                  parameters=compact_schema(tool['parameters'], 256))
                             for name, tool in tools.items() if name in expanded]
@@ -293,6 +338,27 @@ def requested_schemas(reply, tools, bridge_id):
     return list(dict.fromkeys(names))
 
 
+def batchable_read(name, args):
+    """Conservative scheduling hint only. Client permissions still apply to every call."""
+    if name.startswith('functions__'):
+        name = name[len('functions__'):]
+    if 'sandbox_permissions' in args or 'justification' in args:
+        return False
+    if name in {'Read', 'Glob', 'Grep', 'read_file', 'list_dir', 'grep_files'}:
+        return True
+    if name != 'exec_command' or not isinstance(args.get('cmd'), str):
+        return False
+    if set(args) - {'cmd', 'workdir', 'yield_time_ms', 'max_output_tokens', 'login'}:
+        return False
+    if args['cmd'] == 'rg --files':
+        return True
+    # Only a single command with a plain path. Never try to parse arbitrary shell syntax.
+    return bool(re.fullmatch(
+        r'(?:(?:Get-Content|Get-ChildItem) +(?:-LiteralPath +)?|(?:cat|ls|rg --files) +)'
+        r'(?:(?:[A-Za-z]:)?[A-Za-z0-9_./\\][A-Za-z0-9_./\\-]*|'
+        r"'(?:[A-Za-z]:)?[A-Za-z0-9_./\\][A-Za-z0-9_ ./\\-]*')", args['cmd']))
+
+
 def decode_reply(reply, tools, choice, parallel, bridge_id):
     value = reply_object(reply)
     if value is None and re.match(r'^\s*(?:```(?:json)?\s*)?\{',reply) and re.search(r'"(?:bridge_id|tool_calls|load_tools)"\s*:',reply):
@@ -323,6 +389,8 @@ def decode_reply(reply, tools, choice, parallel, bridge_id):
         # Validate common object-schema constraints; the client remains responsible
         # for full schema validation and all permission decisions before execution.
         validate_arguments(args, tools[name]['parameters'])
+        if len(calls) > 1 and (len(calls) > 4 or not batchable_read(name, args)):
+            raise BridgeError('Batch only 2-4 independent reads. Return a single call for other tools.')
         converted.append({'id': 'call_' + secrets.token_hex(12), 'type': 'function',
                           'function': {'name': name, 'arguments': dumps(args)}})
     if converted:

@@ -33,6 +33,26 @@ class ToolHTTPTest(unittest.TestCase):
     close = fixtures.GatewayTest.close
     request = fixtures.GatewayTest.request
 
+    def test_batch_only_declared_reads_and_plain_read_commands(self):
+        tools = {name: {'parameters': {'type': 'object'}} for name in
+                 ('Read', 'functions__read_file', 'exec_command', 'apply_patch', 'unknown')}
+        def decode(calls):
+            raw = json.dumps({'bridge_id': 'id', 'tool_calls': calls})
+            return decode_reply(raw, tools, 'auto', True, 'id')[0]['tool_calls']
+        read = {'name': 'Read', 'arguments': {'file_path': 'a'}}
+        command = {'name': 'exec_command', 'arguments': {'cmd': "Get-Content -LiteralPath 'src/file a.py'"}}
+        files = dict(command, arguments={'cmd': 'rg --files src'})
+        self.assertEqual(len(decode([read, command, files, {'name': 'functions__read_file', 'arguments': {}}])), 4)
+        with self.assertRaises(BridgeError):
+            decode([read] * 5)
+        for other in ({'name': 'apply_patch', 'arguments': {}}, {'name': 'unknown', 'arguments': {}},
+                      dict(command, arguments={'cmd': 'cat a; echo changed > b'}),
+                      dict(command, arguments={'cmd': 'cat $(echo a)'}),
+                      dict(command, arguments={'cmd': 'cat a', 'sandbox_permissions': 'require_escalated'})):
+            self.assertEqual(len(decode([other])), 1)
+            with self.assertRaises(BridgeError):
+                decode([read, other])
+
     def test_large_catalog_schema_lookup_then_call_and_replay(self):
         tools = many_tools()
         def ask(prompt):
@@ -65,6 +85,24 @@ class ToolHTTPTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(body['error']['code'], 'invalid_tool_response')
         self.assertEqual(self.backend.ask.call_count, 2)
+
+    def test_large_catalog_expands_recent_tools_from_current_definitions_only(self):
+        tools = many_tools()
+        tools[-1]['function']['parameters']['required'] = ['options']
+        history = [{'role':'user','content':'Use the same tool.'}]
+        for i, name in enumerate(('removed_function', 'catalog_tool_432')):
+            history.extend([{'role':'assistant', 'tool_calls':[{'type':'function','id':f'c{i}',
+                'function':{'name':name,'arguments':'{}'}}]},
+                {'role':'tool','tool_call_id':f'c{i}','content':'ok'}])
+        self.backend.ask.side_effect = lambda p: envelope(p, calls=[
+            {'name':'catalog_tool_432','arguments':{'options':{}}}])
+        status, data = self.request(payload={'model':'dot', 'tools':tools, 'messages':history})
+        self.assertEqual(status, 200, data)
+        self.backend.ask.assert_called_once()
+        wire = json.loads(self.backend.ask.call_args.args[0].rsplit('\n',1)[-1])
+        self.assertEqual([t['name'] for t in wire['tools']], ['catalog_tool_432'])
+        self.assertEqual(wire['tools'][0]['parameters']['required'], ['options'])
+        self.assertEqual(len(wire['tool_catalog']), 433)
 
     def test_tool_roundtrip_and_replay(self):
         self.backend.ask.side_effect = lambda p: envelope(p, calls=[{'name': 'Read', 'arguments': {'file_path': 'fixture.txt'}}])
@@ -147,6 +185,44 @@ class ToolHTTPTest(unittest.TestCase):
 
 
 class BridgeValidationTest(unittest.TestCase):
+    def test_chat_auto_reads_only_for_omitted_flag_and_auto_choice(self):
+        tools = [{'type': 'function', 'function': {'name': name}} for name in ('Read', 'Glob', 'Grep')]
+        data = {'model': 'dot', 'messages': [{'role': 'user', 'content': 'inspect'}], 'tools': tools}
+        def chat(**fields):
+            return parse_request({**data, **fields}, native_session=True, chat_read_default=True)
+        self.assertTrue(chat().parallel_tools)
+        self.assertFalse(parse_request(data, native_session=True).parallel_tools)
+        self.assertFalse(chat(parallel_tool_calls=False).parallel_tools)
+        self.assertFalse(chat(parallel_tool_calls=None).parallel_tools)
+        self.assertNotEqual(chat().digest, chat(parallel_tool_calls=None).digest)
+        self.assertFalse(chat(tool_choice='none').parallel_tools)
+        self.assertFalse(chat(tool_choice='required').parallel_tools)
+        self.assertFalse(chat(tools=tools[:2]).parallel_tools)
+        self.assertTrue(chat(tools=tools[:2], parallel_tool_calls=True).parallel_tools)
+
+    def test_verbose_native_catalog_compacts_only_docs_without_extra_lookup(self):
+        tools = many_tools(29)
+        messages = [{'role': 'system', 'content': 'policy ' * 3000},
+                    {'role': 'user', 'content': 'read files'}]
+        schema = tools[0]['function']['parameters']
+        schema['properties']['description'] = {'type': 'string', 'enum': ['exact' * 150]}
+        schema['additionalProperties'] = False
+        payload = dict(model='dot', messages=messages, tools=tools)
+        req = parse_request(payload, native_session=True)
+        wire = json.loads(req.text.rsplit('\n', 1)[1])
+        self.assertEqual(messages, wire['messages'])
+        self.assertEqual(len(wire['tools']), len(tools))
+        self.assertNotIn('tool_catalog', wire)
+        self.assertLess(len(req.text), 80000)
+        self.assertLessEqual(len(wire['tools'][0]['description']), 256)
+        sent = wire['tools'][0]['parameters']
+        self.assertEqual(sent['properties']['description'], schema['properties']['description'])
+        self.assertEqual(sent['required'], ['value'])
+        self.assertIs(sent['additionalProperties'], False)
+        self.assertLessEqual(len(sent['properties']['value']['description']), 96)
+        self.assertEqual(req.tools['catalog_tool_0']['parameters'], schema)
+        self.assertEqual(req.digest, parse_request(payload).digest)
+
     def test_large_catalog_preloads_common_schema_without_dropping_other_tools(self):
         tools = many_tools() + [{'type': 'function', 'function': {'name': 'exec_command',
             'description': 'Execute a local command.', 'parameters': {'type': 'object',

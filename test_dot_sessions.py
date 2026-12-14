@@ -83,17 +83,23 @@ class DotSessionTests(unittest.TestCase):
             self.assertEqual(normalize_tool_pending_ack(changed,frame,'a'*32,{'read_file':{}})['status'],'tool_pending')
 
     def test_explicit_native_model_is_passed_and_requires_matching_ack(self):
-        self.store.native_model = 'gpt-6.2-astra'
+        self.store.native_model = 'gpt-6.3-astra'
         original = self.master.ask
+        acknowledged = 'gpt-6.3-astra'
         def selected(prompt):
             result = json.loads(original(prompt))
-            self.assertEqual(self.master.frames[-1]['native_model'], 'gpt-6.2-astra')
-            self.assertIn('ACTUAL native creation call', prompt)
-            result['native_model'] = 'gpt-6.2-astra'
+            self.assertEqual(self.master.frames[-1]['native_model'], 'gpt-6.3-astra')
+            self.assertIn('model="gpt-6.3-astra" to the ACTUAL native creation call for BOTH worker and reviewer', prompt)
+            result['native_model'] = acknowledged
             return json.dumps(result)
         self.master.ask = selected
         result = self.execute('astra-native', request([{'role': 'user', 'content': 'model-selection fixture'}]))
         self.assertTrue(result.state['worker'])
+        self.assertTrue(result.state['reviewer'])
+        acknowledged = 'gpt-6.2-astra'
+        with self.assertRaises(GatewayError) as error:
+            self.execute('astra-wrong-ack', request([{'role': 'user', 'content': 'wrong model fixture'}]))
+        self.assertEqual(error.exception.code, 'native_model_unverified')
         self.master.ask = original
         with self.assertRaises(GatewayError) as error:
             self.execute('astra-missing-ack', request([{'role': 'user', 'content': 'another fixture'}]))
@@ -479,6 +485,55 @@ class DotSessionTests(unittest.TestCase):
         for command in ('Remove-Item -Recurse project', 'git reset --hard', 'npm publish', 'echo changed > config'):
             self.assertTrue(synchronous_review([{'name': 'exec_command', 'arguments': {'cmd': command}}]))
 
+    def test_chat_native_auto_parallel_replay_and_client_opt_out(self):
+        import http.client, threading, re
+        from gateway import make_server
+        self.store.review_gate = False
+        original = self.master.ask
+        def answer(prompt):
+            receipt = json.loads(original(prompt))
+            frame = self.master.frames[-1]
+            bridge = re.search(r'"bridge_id":"([a-f0-9]{32})"', frame['request_instructions'])[1]
+            count = 2 if frame['request_options']['parallel_tool_calls'] else 1
+            calls = [{'name': 'Read', 'arguments': {'file_path': str(i)}} for i in range(count)]
+            receipt['reply'] = json.dumps({'bridge_id': bridge, 'tool_calls': calls})
+            return json.dumps(receipt)
+        self.master.ask = answer
+        server = make_server(0, 'local-test-key', self.master, session_router=self.store)
+        thread = threading.Thread(target=server.serve_forever, args=(.01,))
+        thread.start()
+        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+        try:
+            for sid, options, count, source in [('auto', {}, 2, 'chat_read_default'),
+                                                 ('off', {'parallel_tool_calls': False}, 1, 'client')]:
+                payload = dict(model='dot', messages=[{'role': 'user', 'content': 'read'}],
+                               tools=[{'type': 'function', 'function': {'name': name}}
+                                      for name in ('Read', 'Grep', 'Glob')], **options)
+                headers = {'Authorization': 'Bearer local-test-key', 'Content-Type': 'application/json',
+                           'X-Dot-Session-ID': sid, 'Idempotency-Key': 'fixture'}
+                conn.request('POST', '/v1/chat/completions', json.dumps(payload), headers)
+                result = conn.getresponse()
+                data = json.loads(result.read())
+                self.assertEqual(result.status, 200, data)
+                calls = data['choices'][0]['message']['tool_calls']
+                self.assertEqual(len(calls), count)
+                conn.request('POST', '/v1/chat/completions', json.dumps(dict(payload, stream=True)), headers)
+                result = conn.getresponse()
+                raw = result.read()
+                self.assertEqual(result.status, 200)
+                for call in calls:
+                    self.assertIn(call['id'].encode(), raw)
+                metrics = server.recent[-2]
+                self.assertEqual(metrics['parallel_source'], source)
+                self.assertEqual(metrics['control_chars'], len(self.master.prompts[-1]))
+                self.assertGreater(metrics['schema_chars'], 0)
+            self.assertEqual(len(self.master.frames), 2)
+        finally:
+            conn.close()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_malformed_tool_reply_is_repaired_on_same_worker_before_client_delivery(self):
         import http.client,threading,re
         from gateway import make_server
@@ -594,6 +649,125 @@ class DotSessionTests(unittest.TestCase):
         frame = self.master.frames[-1]
         self.assertEqual(frame['messages_delta'], [result])
         self.assertEqual(frame['tool_result_calls'], assistant['tool_calls'])
+
+    def test_refused_tool_result_is_not_forwarded_again_or_converted_to_success(self):
+        self.store.review_gate = False
+        req = self.tool_request()
+        self.master.reply_override = json.dumps({'bridge_id': req.bridge_id, 'content': '',
+            'tool_calls': [{'name':'read_file', 'arguments':{'path':'a'*700}}]})
+        first = self.store.begin('rejected-result', req)
+        raw = first.ask(self.master, req.text, lambda _: None, time.monotonic() + 10)
+        assistant, _ = decode_reply(raw, req.tools, req.tool_choice, req.parallel_tools, req.bridge_id)
+        first.commit({'choices':[{'message':assistant}]})
+        history = req.messages + [assistant, {'role':'tool', 'tool_call_id':assistant['tool_calls'][0]['id'],
+                                             'content':'private result'}]
+        original = self.master.ask
+        def refuse(prompt):
+            reply = json.loads(original(prompt))
+            reply.update(status='unsupported', reply=None, reason_code='invalid_prompt',
+                         client_tool_executed=False, review_status='audit_unavailable',
+                         review_reply=None, audit_receipt=None)
+            return json.dumps(reply)
+        self.master.ask = refuse
+        req = request(history)
+        run = self.store.begin('rejected-result', req)
+        with self.assertRaises(GatewayError) as exc:
+            run.ask(self.master, req.text, lambda _: None, time.monotonic()+10)
+        self.assertEqual(exc.exception.code, 'native_input_rejected')
+        run.abort()
+        self.assertEqual(run.state['status'], 'active')
+        self.assertEqual(run.first_frame_sizes['refusal_tool_results'], 1)
+        self.assertEqual(run.first_frame_sizes['refusal_cause'], 'invalid_prompt')
+        self.assertEqual(run.state['prefix'], first.state['prefix'])
+        self.master.ask, self.master.reply_override = original, None
+        followup = {'role':'user','content':'a different request'}
+        self.execute('rejected-result', request(history + [followup]))
+        frame = self.master.frames[-1]
+        self.assertEqual(frame['worker_id'], first.state['worker'])
+        self.assertEqual(frame['reviewer_id'], first.state['reviewer'])
+        self.assertEqual(frame['messages_delta'], [followup])
+        self.assertEqual(frame['tool_result_calls'], [])
+        self.assertNotIn('private result', self.master.prompts[-1])
+
+    def test_long_arguments_reference_previous_call_order_only_on_matching_append(self):
+        req = parse_request({'model': 'dot', 'messages': [{'role': 'user', 'content': 'inspect'}],
+                             'parallel_tool_calls': True, 'tools': [{'type': 'function', 'function': {
+                                 'name': 'read_file', 'parameters': {'type': 'object'}}}]})
+        calls = [{'name': 'read_file', 'arguments': {'path': str(i) * 3000}} for i in range(2)]
+        self.master.reply_override = json.dumps({'bridge_id': req.bridge_id, 'tool_calls': calls})
+        run = self.store.begin('long-results', req)
+        raw = run.ask(self.master, req.text, lambda _: None, time.monotonic() + 10)
+        assistant, _ = decode_reply(raw, req.tools, req.tool_choice, True, req.bridge_id)
+        run.commit({'choices': [{'message': assistant}]})
+        results = [{'role': 'tool', 'tool_call_id': c['id'], 'content': 'result-' + str(i)}
+                   for i, c in reversed(list(enumerate(assistant['tool_calls'])))]
+        history = req.messages + [assistant] + results
+        self.master.reply_override = None
+        self.execute('long-results', request(history))
+        frame = self.master.frames[-1]
+        self.assertEqual(frame['messages_delta'], results)
+        self.assertIn('prior_call_index', frame['request_instructions'])
+        refs = frame['tool_result_calls']
+        self.assertEqual([c['id'] for c in refs], [c['id'] for c in assistant['tool_calls']])
+        self.assertEqual([c['prior_call_index'] for c in refs], [0, 1])
+        self.assertEqual(len({c['arguments_sha256'] for c in refs}), 2)
+        self.assertFalse(any('arguments' in c['function'] for c in refs))
+        self.assertNotIn('0' * 3000, self.master.prompts[-1])
+        changed = json.loads(json.dumps(history))
+        changed[1]['tool_calls'][0]['function']['arguments'] = '{"path":"changed"}'
+        self.master.worker_override = '/root/worker_fork'
+        self.master.reviewer_override = '/root/reviewer_fork'
+        self.execute('long-results', request(changed))
+        fork = self.master.frames[-1]
+        self.assertEqual(fork['action'], 'create_pair')
+        self.assertEqual(fork['tool_result_calls'], changed[1]['tool_calls'])
+
+    def test_large_native_history_requires_verified_prefix_and_keeps_explicit_compaction(self):
+        def native(messages, **kwargs):
+            return parse_request(dict(model='dot', messages=messages, **kwargs), native_session=True)
+        original = [{'role': 'system', 'content': 'retained' * 9000}, {'role': 'user', 'content': 'start'}]
+        first = self.execute('long', native(original))
+        answer = {'role': 'assistant', 'content': 'child answer'}
+        history = original + [answer, {'role': 'user', 'content': 'next' * 9000}]
+        with self.assertRaises(GatewayError):
+            request(history)
+        for key, messages in [('new', history), ('long', [dict(original[0], content='edited' * 12000)] + history[1:]),
+                              ('long', original + [answer, {'role': 'user', 'content': 'x' * 100001}])]:
+            with self.assertRaises(GatewayError) as caught:
+                self.store.begin(key, native(messages))
+            self.assertEqual(caught.exception.code, 'context_length_exceeded')
+        self.assertEqual(len(self.master.frames), 1)
+        tools = [{'type': 'function', 'function': {'name': 'Read', 'parameters': {'type': 'object'}}}]
+        second = self.execute('long', native(history, tools=tools))
+        self.assertEqual(first.state['generation'], second.state['generation'])
+        self.assertEqual(self.master.frames[-1]['messages_delta'], [history[-1]])
+        self.assertNotIn('retained' * 100, self.master.prompts[-1])
+        self.assertIsNotNone(self.execute('long', native(history, tools=tools)).replay)
+        marker = {'role': 'user', 'content': 'You are doing a CONTEXT CHECKPOINT COMPACTION. Summarize.'}
+        summary = self.execute('long', native(history + [answer, marker]))
+        self.assertTrue(summary.compaction)
+        self.assertEqual(self.master.frames[-1]['messages_delta'], [marker])
+        self.assertEqual(len(self.master.frames), 3)
+
+    def test_native_message_count_and_final_control_budget_are_still_bounded(self):
+        def native(messages):
+            return parse_request(dict(model='dot', messages=messages), native_session=True)
+        history = [{'role': 'user', 'content': str(i)} for i in range(128)]
+        first = self.execute('many', native(history))
+        history.append({'role': 'assistant', 'content': 'child answer'})
+        with self.assertRaises(GatewayError):
+            self.store.begin('new', native(history))
+        with self.assertRaises(GatewayError):
+            self.store.begin('many', native(history + history[:128] + history[:1]))
+        large = native(history + [{'role': 'user', 'content': 'x' * 60000}])
+        run = self.store.begin('many', large)
+        with self.assertRaises(GatewayError) as caught:
+            run.ask(self.master, large.text, lambda _: None, time.monotonic() + 10)
+        self.assertEqual(caught.exception.code, 'isolated_context_too_large')
+        run.abort()
+        last = self.execute('many', native(history + [{'role': 'user', 'content': 'short'}]))
+        self.assertEqual(first.state['generation'], last.state['generation'])
+        self.assertEqual(len(self.master.frames), 2)
 
     def test_audit_findings_are_bound_to_session_and_generation(self):
         first = request([{'role': 'user', 'content': 'first'}])

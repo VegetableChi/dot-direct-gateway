@@ -40,6 +40,61 @@ class ResponsesHTTPTest(unittest.TestCase):
         status, _ = self.request({'model': 'dot', 'input': 'x', 'text': {'format': {'type': 'json_schema'}}})
         self.assertEqual(status, 400)
 
+    def test_completed_content_checks_object_and_basic_schema_constraints(self):
+        schema = {'type':'object', 'required':['ok'], 'additionalProperties':False,
+                  'properties':{'ok':{'type':'boolean'}}}
+        payload = {'model':'dot','input':'demo','text':{'format':{
+            'type':'json_schema','name':'test','strict':True,'schema':schema}}}
+        for value in ('{}', '{"ok":42}', '{"ok":true,"other":1}', '[]'):
+            self.backend.ask.return_value = value
+            self.assertEqual(self.request(payload)[0], 502)
+        self.assertEqual(self.request(dict(payload, text={'format':{'type':'json_object'}}))[0], 502)
+        self.backend.ask.return_value = '{"ok":true}'
+        self.assertEqual(self.request(payload)[0], 200)
+
+    def test_invalid_structured_content_is_never_committed_as_success(self):
+        for index, bad in enumerate(('not json', '{"n":NaN}', json.dumps({'content': 'Infinity', 'tool_calls': []}))):
+            with self.subTest(bad=bad):
+                self.backend.ask.return_value = bad
+                payload = {'model': 'dot', 'input': 'demo', 'text': {'format': {'type': 'json_object'}}}
+                first = self.request(payload, str(index))
+                self.assertEqual(first[0], 502)
+                self.assertEqual(json.loads(first[1])['error']['code'], 'invalid_structured_response')
+                self.assertEqual(first, self.request(dict(payload, stream=True), str(index)))
+        self.assertEqual(self.backend.ask.call_count, 3)
+        rows = self.server.journal.db.execute('SELECT state,result FROM requests').fetchall()
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(row['state'], 'output_invalid')
+            self.assertNotIn('choices', json.loads(row['result']))
+
+    def test_additional_tools_are_merged_and_never_become_chat_messages(self):
+        fn = {'type': 'function', 'name': 'read', 'parameters': {'type': 'object'}}
+        group = {'type': 'namespace', 'name': 'fs', 'tools': [fn]}
+        message = {'role': 'user', 'content': 'Read fixture'}
+        payload = {'model': 'dot', 'tools': [group], 'input': [
+            {'type': 'additional_tools', 'tools': [group, {'type': 'custom', 'name': 'patch'}]}, message]}
+        chat, custom = to_chat(payload)
+        self.assertEqual(chat['messages'], [message])
+        self.assertEqual(set(custom), {'fs__read', 'patch'})
+        self.assertEqual(len(chat['tools']), 2)
+        self.assertEqual(payload['tools'], [group])
+        self.backend.ask.side_effect = lambda p: envelope(p, calls=[{'name': 'fs__read', 'arguments': {}}])
+        status, raw = self.request(payload, 'extra')
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['output'][0]['namespace'], 'fs')
+        equivalent = dict(payload, tools=[group, {'type': 'custom', 'name': 'patch'}], input=[message])
+        self.assertEqual(self.request(equivalent, 'extra'), (status, raw))
+        self.backend.ask.assert_called_once()
+
+    def test_conflicting_or_malformed_additional_tools_are_rejected_before_send(self):
+        fn = {'type': 'function', 'name': 'read', 'parameters': {'type': 'object'}}
+        for extra in ('wrong', None, [dict(fn, description='different')], [{'type':'custom','name':'read'}]):
+            payload = {'model':'dot', 'tools':[fn], 'input':[
+                {'type':'additional_tools','tools':extra}, {'role':'user','content':'demo'}]}
+            self.assertEqual(self.request(payload)[0], 400)
+        self.backend.ask.assert_not_called()
+
     def test_assistant_text_and_call_roundtrip_remain_one_history_message(self):
         completion = {'id': 'chatcmpl-test', 'created': 1, 'model': 'dot', 'choices': [{'finish_reason': 'tool_calls',
             'message': {'role': 'assistant', 'content': 'Read the file first.', 'tool_calls': [
@@ -77,6 +132,7 @@ class ResponsesHTTPTest(unittest.TestCase):
         status, raw = self.request(payload, 'native-text')
         self.assertEqual(status, 200)
         response = json.loads(raw)
+        self.assertFalse(response['parallel_tool_calls'])
         self.assertEqual(response['output'][0]['content'][0]['text'], 'answer')
         payload['stream'] = True
         status, raw = self.request(payload, 'native-text')
@@ -84,6 +140,24 @@ class ResponsesHTTPTest(unittest.TestCase):
         self.assertIn(b'event: response.completed', raw)
         self.assertIn(response['id'].encode(), raw)
         self.backend.ask.assert_called_once()
+
+    def test_parallel_reads_json_and_sse_replay_match_request(self):
+        calls = [{'name': 'read_file', 'arguments': {'path': str(i)}} for i in range(4)]
+        payload = {'model': 'dot', 'input': 'Read files', 'parallel_tool_calls': True,
+                   'tools': [{'type': 'function', 'name': 'read_file', 'parameters': {'type': 'object'}}]}
+        self.backend.ask.side_effect = lambda p: envelope(p, calls=calls)
+        status, raw = self.request(payload, 'parallel')
+        self.assertEqual(status, 200)
+        response = json.loads(raw)
+        self.assertTrue(response['parallel_tool_calls'])
+        self.assertEqual(len({item['call_id'] for item in response['output']}), 4)
+        status, raw = self.request(dict(payload, stream=True), 'parallel')
+        self.assertEqual(status, 200)
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: ')]
+        self.assertTrue(all(c['response']['parallel_tool_calls'] for c in chunks if 'response' in c))
+        self.assertEqual(chunks[-1]['response'], response)
+        self.backend.ask.assert_called_once()
+        self.assertEqual(self.request(dict(payload, parallel_tool_calls=False))[0], 400)
 
     def test_function_call_and_result(self):
         payload = {'model': 'dot', 'input': 'Read fixture.txt', 'tools': [

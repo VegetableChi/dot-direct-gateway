@@ -1,7 +1,7 @@
 """Narrow text adapter for an owner-approved, existing primary Dot."""
 import argparse
 import base64
-from contextlib import nullcontext, contextmanager
+from contextlib import ExitStack, nullcontext, contextmanager
 import http.client
 import hashlib
 import json
@@ -27,6 +27,7 @@ HOST = "chatgpt.com"
 PREFIX = "/backend-api"
 MAX_JSON = 1024 * 1024
 MAX_HISTORY_JSON = 32 * 1024 * 1024
+MAX_HISTORY_PAGES = 4
 MAX_IMAGE_JSON = 24 * 1024 * 1024
 AUTH_CLAIMS = "https://api.openai.com/auth"
 ID = re.compile(r"[A-Za-z0-9_~-]{1,240}", re.ASCII)
@@ -38,7 +39,8 @@ def response_limit(method, path):
     # History includes client system prompts and tool definitions. A few full
     # coding-client turns can exceed the small auth/profile JSON limit. Keep
     # that smaller limit for every other endpoint, with a bounded history cap.
-    if method == 'GET' and re.fullmatch(r'/messaging/rooms/[A-Za-z0-9_~-]{1,240}/messages\?limit=32', path):
+    if method == 'GET' and re.fullmatch(r'/messaging/rooms/[A-Za-z0-9_~-]{1,240}/messages\?limit=32'
+                                        r'(?:&before=[A-Za-z0-9_~-]{1,240})?', path):
         return MAX_HISTORY_JSON
     return MAX_JSON
 
@@ -91,6 +93,24 @@ def valid_id(value):
 
 def obj(value):
     return value if isinstance(value, dict) else {}
+
+
+def history_pages(call, path, previous):
+    """Read older windows up to a recent overlap. Each window is oldest first."""
+    base = path + '?limit=32'
+    url, cursors = base, set()
+    for _ in range(MAX_HISTORY_PAGES):
+        rows = call(url).get('items')
+        if not isinstance(rows, list):
+            fail('dot_protocol_mismatch', 'Upstream did not return a message list.')
+        yield rows
+        if len(rows) < 32 or (previous and any(obj(row).get('id') == previous for row in rows)):
+            return
+        cursor = obj(rows[0]).get('id')
+        if not valid_id(cursor) or cursor in cursors:
+            return
+        cursors.add(cursor)
+        url = base + '&before=' + cursor
 
 
 def token_identity(value):
@@ -212,17 +232,45 @@ class OfficialTransport:
     def __init__(self):
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.tls.load_default_certs()
+        self.local = threading.local()
+
+    @contextmanager
+    def turn(self):
+        """Only pool connections within one authenticated upstream operation."""
+        previous = getattr(self.local, 'pool', None)
+        self.local.pool = pool = []
+        try:
+            yield
+        finally:
+            self.local.pool = previous
+            if pool:
+                pool.pop().close()
 
     def __call__(self, method, path, headers, body, timeout):
         # http.client uses no HTTP(S)_PROXY, never follows redirects, and
         # verifies the configured hostname with the OS trust roots.
-        conn = http.client.HTTPSConnection(HOST, 443, timeout=timeout, context=self.tls)
+        pool = getattr(self.local, 'pool', None)
+        # Never put a business POST on an idle connection or retry it on a
+        # socket failure. Its verified receipt is the only recovery mechanism.
+        if pool and method != 'GET':
+            pool.pop().close()
+        conn = pool.pop() if pool else http.client.HTTPSConnection(HOST, 443, timeout=timeout, context=self.tls)
         try:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
             conn.request(method, PREFIX + path, body=body, headers=headers)
             response = conn.getresponse()
-            return response.status, response.read(response_limit(method, path) + 1)
+            limit = response_limit(method, path)
+            raw = response.read(limit + 1)
+            if (pool is not None and len(raw) <= limit and 200 <= response.status < 300
+                    and not response.will_close and response.isclosed() and conn.sock is not None):
+                pool.append(conn)
+                conn = None
+            return response.status, raw
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
 
 class RoomLane:
@@ -268,8 +316,9 @@ class RoomLane:
 
 
 class Direct:
-    def __init__(self, auth, transport, expected_room, timeout=75, poll=2):
+    def __init__(self, auth, transport, expected_room, timeout=75, poll=2, *, room_push=None):
         self.auth, self.transport = auth, transport
+        self.room_push = room_push
         self.expected_room, self.timeout, self.poll = expected_room, timeout, poll
         self.room_lane_path = (Path(auth.home).parent / ('primary-request-' +
                                hashlib.sha256((expected_room or 'primary').encode()).hexdigest()[:20] + '.lock')
@@ -289,6 +338,13 @@ class Direct:
         if self.native_dispatcher is not None:
             self.native_dispatcher.close()
             self.native_dispatcher = None
+
+    def close_room_push(self):
+        if self.room_push is not None:
+            self.room_push.close()
+
+    def room_push_status(self):
+        return self.room_push.snapshot() if self.room_push is not None else {'mode': 'polling'}
 
     def native_dispatch_status(self):
         return self.native_dispatcher.snapshot() if self.native_dispatcher is not None else {'mode':'synchronous'}
@@ -463,7 +519,10 @@ class Direct:
         store = Outbound(self.outbound_path) if self.outbound_path else None
         self.reply_meta.bridge = None
         try:
-            return self._ask_with_receipt(text, on_state, deadline, store, attachments, capture_attachments)
+            with ExitStack() as stack:
+                if isinstance(self.transport, OfficialTransport):
+                    stack.enter_context(self.transport.turn())
+                return self._ask_with_receipt(text, on_state, deadline, store, stack, attachments, capture_attachments)
         finally:
             if store:
                 store.close()
@@ -471,7 +530,7 @@ class Direct:
     def last_response_bridge(self):
         return getattr(self.reply_meta, 'bridge', None)
 
-    def _ask_with_receipt(self, text, on_state, deadline, store, attachments=None, capture_attachments=False):
+    def _ask_with_receipt(self, text, on_state, deadline, store, stack, attachments=None, capture_attachments=False):
         started, nonce = time.monotonic(), secrets.token_hex(16)
         def timing(event, **fields):
             print('Dot timing: ' + json.dumps({'nonce': nonce, 'event': event, 'wall_time': time.time(),
@@ -504,7 +563,25 @@ class Direct:
         elif frame and frame.get('resume_only'):
             fail('recovery_receipt_missing', 'No durable receipt exists for this uncertain request; no resend was attempted.', 409)
         self.reply_meta.bridge = bridge
+        sent = record['message_id'] if record else None
         marker = "DOTGW-" + nonce
+        wake = None
+        if self.room_push is not None:
+            # Use the verified login already acquired for this turn. Discovery
+            # runs on the listener thread, never in the business send path.
+            def discover():
+                data = self.request(token, account, min(deadline, time.monotonic() + 5), '/celsius/ws/user')
+                return data.get('websocket_url')
+            identity = (self.expected_room, account, owner, dot)
+            wake = stack.enter_context(self.room_push.watch(identity, discover, marker=marker, sent=sent))
+
+        def wait_for_history():
+            seconds = min(self.poll, max(0, deadline - time.monotonic()))
+            if wake is None:
+                time.sleep(seconds)
+            else:
+                wake.wait(seconds)
+
         content = ("只返回最终结果，不发进度。首行原样写标记，第二行起写答案。"
                    "不要修改长期设置或权限。\n" + marker + "\n\n" + text)
         native_content = {'text': content}
@@ -512,7 +589,6 @@ class Direct:
             native_content['attachments'] = [{'type': 'file', 'file_id': ref['file_id']} for ref in attachments.values()]
         offset = datetime.now().astimezone().utcoffset()
         # Commit the uncertain-send boundary before touching the network.
-        sent = record['message_id'] if record else None
         if not record:
             if store and key:
                 store.reserve(key, frame['input_digest'], nonce, owner, dot, bridge)
@@ -531,38 +607,59 @@ class Direct:
                 if result.get("request_id") != nonce or result.get("account_user_id") != owner or not valid_id(sent):
                     fail("send_unconfirmed", "Send receipt did not verify. Check the Dot chat; do not automatically resend.")
                 timing('post_ack', upstream_created_at=result.get('created_at'))
+                if wake is not None:
+                    with self.room_push.lock:
+                        wake.sent = sent
                 if store and key:
                     store.update(key, message_id=sent)
         on_state("sent_waiting")
-        while time.monotonic() < deadline:
-            try:
-                rows = call(path + "?limit=32").get("items")
-            except GatewayError as error:
-                if error.code != 'dot_connection_failed':
-                    raise
-                # The POST is already acknowledged. Retrying only this GET
-                # cannot send the client task twice or create duplicate agents.
-                time.sleep(min(self.poll, max(0, deadline - time.monotonic())))
-                continue
-            if not isinstance(rows, list):
-                fail("dot_protocol_mismatch", "Upstream did not return a message list.")
-            if not sent:
+        polls = backfills = 0
+        previous, refresh = None, 0
+
+        def candidates():
+            nonlocal sent, previous, refresh, backfills
+            # Revisit older pages periodically in case an existing row was edited.
+            now = time.monotonic()
+            overlap = previous if sent and now < refresh else None
+            buffered, latest = [], None
+            for page, rows in enumerate(history_pages(call, path, overlap)):
+                if page:
+                    backfills += 1
+                elif rows:
+                    latest = obj(rows[-1]).get('id')
+                # A lost POST acknowledgement can be older than its answer.
+                # Keep only potential replies until we can verify the receipt.
                 for row in map(obj, rows):
                     body = obj(row.get('content'))
-                    if (row.get('account_user_id') == owner and row.get('request_id') == nonce
+                    if (not sent and row.get('account_user_id') == owner and row.get('request_id') == nonce
                             and not row.get('deleted_at') and valid_id(row.get('id'))
                             and isinstance(body.get('text'), str)
                             and re.search(r'(?m)^' + re.escape(marker) + r'\r?$', body['text'])):
                         sent = row['id']
+                        if wake is not None:
+                            with self.room_push.lock:
+                                wake.sent = sent
                         if store and key:
                             store.update(key, message_id=sent)
                         timing('post_ack_recovered')
-                        break
-                if not sent:
-                    time.sleep(min(self.poll, max(0, deadline - time.monotonic())))
-                    continue
-            for row in map(obj, rows):
-                if (row.get("account_user_id") != dot or row.get("role") not in ("assistant", "user")
+                        yield from buffered
+                        buffered.clear()
+                    if row.get('account_user_id') != dot:
+                        continue
+                    if sent:
+                        yield row
+                    elif body.get('elicitation') or (isinstance(body.get('text'), str)
+                                                      and body['text'].startswith(marker)):
+                        buffered.append(row)
+                if sent and any(obj(row).get('id') == sent for row in rows):
+                    break
+            previous = latest if valid_id(latest) else None
+            if now >= refresh:
+                refresh = now + 10
+
+        def read_reply():
+            for row in candidates():
+                if (row.get("role") not in ("assistant", "user")
                         or row.get("deleted_at") or not valid_id(row.get("id")) or row["id"] == sent):
                     continue
                 body = obj(row.get("content"))
@@ -588,10 +685,23 @@ class Direct:
                                            'message_id': row['id'], 'room_id': path.split('/')[-2]}, ensure_ascii=False)
                     if store and key:
                         store.update(key, message_id=sent, reply=rest.strip())
-                    timing('reply_matched')
+                    if wake is not None:
+                        self.room_push.matched(wake, row['id'], len(answer))
+                    timing('reply_matched', polls=polls, backfills=backfills, push_wakeups=wake.wakeups if wake else 0)
                     return rest.strip()
-            time.sleep(min(self.poll, max(0, deadline - time.monotonic())))
-        timing('reply_timeout')
+
+        while time.monotonic() < deadline:
+            try:
+                polls += 1
+                reply = read_reply()
+                if reply is not None:
+                    return reply
+            except GatewayError as error:
+                if error.code != 'dot_connection_failed':
+                    raise
+                # Retry only history reads. Never repeat an uncertain POST.
+            wait_for_history()
+        timing('reply_timeout', polls=polls, backfills=backfills, push_wakeups=wake.wakeups if wake else 0)
         fail("dot_timeout", "No correlated reply arrived. Check the Dot chat before retrying.", 504)
 
 
@@ -603,17 +713,22 @@ def main():
     parser.add_argument("--profile")
     parser.add_argument("--expect-room")
     parser.add_argument("--inspect-room", action="store_true", help="Opt-in read-only check of the primary room; no send")
+    parser.add_argument("--no-room-push", action="store_true", help="Use only the existing history poller in live mode")
     parser.add_argument("--timeout", type=int, default=75)
     parser.add_argument("--state-db", help="SQLite request journal; defaults to the user gateway state directory")
     parser.add_argument("--session-agents", action='store_true', help='Create a native Dot worker and goal reviewer per client conversation; no shared fallback')
-    parser.add_argument("--native-model", choices=['gpt-6.2-astra'], help='Explicit owner-selected model for native workers and reviewers')
+    parser.add_argument("--native-model", choices=['gpt-6.3-astra', 'gpt-6.2-astra'], default='gpt-6.3-astra',
+                        help='Model for native workers and reviewers (default: %(default)s)')
     parser.add_argument("--session-concurrency", type=int, default=1, help='Concurrent isolated native sessions (1-5); each session stays ordered')
+    parser.add_argument("--queue-wait", type=int, default=30, help='Seconds to wait for capacity before sending (0-90)')
     parser.add_argument("--async-dispatch", action='store_true', help='Dispatch native pairs quickly and collect results asynchronously')
     parser.add_argument("--async-pairs", type=int, default=3, help='Maximum simultaneous native worker/reviewer pairs (1-3)')
     parser.add_argument("--sessions-db", help='Registry for native Dot child-session mappings')
     args = parser.parse_args()
     if args.async_dispatch and (not args.live or not args.session_agents or not 1 <= args.async_pairs <= 3):
         parser.error('--async-dispatch requires live native sessions and --async-pairs 1-3.')
+    if not 0 <= args.queue_wait <= 90:
+        parser.error('--queue-wait must be 0-90 seconds.')
     if not 1 <= args.session_concurrency <= 5 or (args.session_concurrency > 1 and not args.session_agents):
         parser.error('--session-concurrency must be 1-5 and requires --session-agents above 1.')
     key = os.environ.get("DOT_GATEWAY_KEY", "")
@@ -641,6 +756,14 @@ def main():
             except GatewayError as error:
                 parser.exit(1, f"{error.code}: {error}\n")
             return
+        if not args.no_room_push:
+            from room_push import RoomPush, socket_connector
+            try:
+                connector = socket_connector()
+            except (ImportError, OSError):
+                connector = None
+                print('Room push unavailable. Using history polling.', file=sys.stderr, flush=True)
+            backend.room_push = RoomPush(connector)
     state_db = args.state_db or str(Path.home() / "dot-direct-gateway-v02" / "requests.sqlite3")
     scope = "mock"
     if args.live:
@@ -651,17 +774,20 @@ def main():
             if not args.live:
                 parser.error('--session-agents requires the real original Dot backend.')
             from dot_sessions import DotSessions
-            suffix = '-' + args.native_model if args.native_model else ''
-            registry = args.sessions_db or str(Path(state_db).with_name('native-paired-sessions' + suffix + '.sqlite3'))
+            registry = args.sessions_db or str(Path(state_db).with_name(f'native-paired-sessions-{args.native_model}.sqlite3'))
             router = DotSessions(registry, native_model=args.native_model)
-            scope += ':native-pairs-v2'
-            if args.native_model:
-                scope += ':' + args.native_model
-            if args.async_dispatch:
-                from native_dispatch import NativeDispatcher
-                backend.native_dispatcher = NativeDispatcher(backend, Path(state_db).with_name('native-async-jobs.sqlite3'), args.async_pairs,
-                                                             context_secret=key,context_base_url='http://127.0.0.1:'+str(args.port))
-        server = make_server(args.port, key, backend, state_db=state_db, scope=scope, queue_wait=30, session_router=router, session_concurrency=args.session_concurrency)
+            scope += ':native-pairs-v2:' + args.native_model
+        server = make_server(args.port, key, backend, state_db=state_db, scope=scope, queue_wait=args.queue_wait,
+                             session_router=router, session_concurrency=args.session_concurrency,
+                             turn_timeout=args.timeout)
+        if args.async_dispatch:
+            # A dispatcher immediately resumes pending jobs. Only start it after
+            # acquiring the journal lock and never load a different room's queue.
+            from native_dispatch import NativeDispatcher
+            scope_id = hashlib.sha256(scope.encode()).hexdigest()[:24]
+            jobs = Path(state_db).with_name(f'native-async-jobs-{scope_id}.sqlite3')
+            backend.native_dispatcher = NativeDispatcher(backend, jobs, args.async_pairs,
+                                                         context_secret=key, context_base_url='http://127.0.0.1:'+str(args.port))
     except (OSError, sqlite3.Error):
         parser.exit(1, "Gateway startup failed. Check the port, state database permissions, and whether another gateway owns this journal.\n")
     with server as srv:
