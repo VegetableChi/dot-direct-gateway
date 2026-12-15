@@ -2,7 +2,19 @@
 
 Dot Direct Gateway 是一个本地 Python 网关，将兼容 OpenAI 协议的客户端请求转发到已登录账号的 ChatGPT Dot 对话。它提供文本对话、图片输入、客户端工具调用和原生生图适配，可用于连接 Codex、经协议转换的 Claude Code，以及自定义脚本。
 
-项目依赖 Dot 的非公开接口及本机 Codex app-server 登录状态，属于实验性集成；上游接口变化可能影响兼容性。
+真实模式依赖 Dot 的非公开接口及本机 Codex app-server 登录状态，属于实验性集成。上游接口变化可能影响兼容性。
+
+## 快速开始
+
+在项目根目录打开 PowerShell，按用途选择启动方式。两种模式的客户端模型名都是 `dot`。
+
+| 用途 | 操作 | 默认 Base URL |
+|---|---|---|
+| 不登录账号，验证本地接口 | 按[模拟模式](#模拟模式)启动并发送测试请求 | `http://127.0.0.1:8788/v1` |
+| 首次连接 Dot | 按 [Windows 真实模式](#windows-真实模式)完成登录、密钥配置和房间核验 | `http://127.0.0.1:8789/v1` |
+| 已完成配置，日常使用 Codex | 运行 `.\Start-Gateway.cmd`，看到 `Live gateway ready` 后运行 `.\Start-Codex-Dot.cmd` | `http://127.0.0.1:8789/v1` |
+
+真实网关在后台运行。若网关已经启动，直接运行客户端即可。随附的 Codex 启动器固定检查端口 `8789`，使用自定义端口时需同步调整启动器和 `codex-client/config.toml` 中的地址。
 
 ## 工作方式
 
@@ -65,28 +77,41 @@ py -3.11 -m venv .venv
 
 ## 模拟模式
 
-在 PowerShell 中生成一次性本地密钥并启动：
+以下命令只需要 Python 3.11 标准库。在同一个 PowerShell 窗口中生成临时密钥、启动后台任务并发送请求。模拟服务使用独立的 `mock.sqlite3`，可与真实网关同时运行。
 
 ```powershell
-$env:DOT_GATEWAY_KEY = py -3.11 -c 'import secrets; print(secrets.token_urlsafe(32))'
-py -3.11 direct.py --port 8788
+$mockKey = py -3.11 -c 'import secrets; print(secrets.token_urlsafe(32))'
+$mock = Start-Job -ArgumentList $PWD.Path, $mockKey -ScriptBlock {
+    param($root, $key)
+    Set-Location -LiteralPath $root
+    $env:DOT_GATEWAY_KEY = $key
+    py -3.11 direct.py --port 8788 --state-db mock.sqlite3
+}
+Receive-Job $mock -Keep
 ```
 
-客户端使用 `http://127.0.0.1:8788/v1`、模型 `dot`，并使用相同的 `DOT_GATEWAY_KEY`。模拟模式返回测试回显，不产生真实模型回复。
-
-请求示例（在已加载密钥的 PowerShell 中执行）：
+如果还没有输出，稍后再次运行 `Receive-Job $mock -Keep`。看到 `http://127.0.0.1:8788/v1 (mock)` 后发送请求。若端口已占用，请同时修改启动命令和请求地址中的端口。
 
 ```powershell
 $headers = @{
-    Authorization = 'Bearer ' + $env:DOT_GATEWAY_KEY
+    Authorization = 'Bearer ' + $mockKey
     'Idempotency-Key' = [guid]::NewGuid().ToString('N')
 }
 $body = @{
     model = 'dot'
     messages = @(@{ role = 'user'; content = 'Hello' })
 } | ConvertTo-Json -Depth 8
-Invoke-RestMethod 'http://127.0.0.1:8788/v1/chat/completions' `
+$reply = Invoke-RestMethod 'http://127.0.0.1:8788/v1/chat/completions' `
     -Method Post -Headers $headers -ContentType 'application/json' -Body $body
+$reply.choices[0].message.content
+```
+
+回复应以“模拟回复”开头并包含 `Hello`。测试结束后停止后台任务并清理临时变量。
+
+```powershell
+Stop-Job $mock
+Remove-Job $mock
+Remove-Variable mock, mockKey, headers
 ```
 
 ## Windows 真实模式
@@ -170,9 +195,10 @@ Invoke-RestMethod 'http://127.0.0.1:8788/v1/chat/completions' `
 
 每次先查最新 32 条房间消息。如果页面已满且还没找到匹配回复或原发送消息，按需向前补查，单次最多查 4 页（128 条）。短时间内遇到已查过的记录会提前停止，定期复查较早的页面以捕获后续编辑。超出查询范围的旧回复仍可能无法找回。
 
-本地诊断只读内存数据，重启后清空。使用已加载本地密钥的 PowerShell 查询，端口按实际配置调整。
+本地诊断只读内存数据，重启后清空。启动脚本退出时会恢复原来的环境变量。在 PowerShell 中查询真实网关时，先加载本地密钥，端口按实际配置调整。
 
 ```powershell
+.\Use-Local-Key.ps1
 $diag = Invoke-RestMethod 'http://127.0.0.1:8789/v1/diagnostics' -Headers @{Authorization='Bearer '+$env:DOT_GATEWAY_KEY}
 $diag.room_push
 $diag.room_push.observations
@@ -215,6 +241,8 @@ $diag.recent | Select-Object -First 10 status, elapsed_ms, queue_ms, rounds, par
 | `journal.py` / `outbound.py` | 请求日志与发送回执持久化 |
 | `codex-client/` | 独立 Codex 客户端配置与兼容模型目录 |
 | `test_*.py` | 本地自动化测试 |
+
+根目录的 `ai_work/` 用于本地工作笔记和临时脚本，已由 `.gitignore` 忽略。启动网关和运行测试均不依赖该目录。
 
 ## 测试
 

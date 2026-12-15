@@ -7,7 +7,8 @@ venv/
 .coverage
 htmlcov/
 
-# Local runtime data and backups
+# Local work, runtime data and backups
+/ai_work/
 backups/
 *.log
 *.sqlite
